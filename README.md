@@ -1,6 +1,6 @@
 # HeritageWare Clipper
 
-Independent source interpreter for an initial CA-Clipper 5.2e DOS compatibility target. The current profile runs small ASCII PRGs with one entry procedure. Exact 5.2e behavior remains unverified.
+Independent source interpreter for an initial CA-Clipper 5.2e DOS compatibility target. The current profile runs small ASCII PRGs with local procedure calls. Exact 5.2e behavior remains unverified.
 
 ## Run from a checkout
 
@@ -8,20 +8,21 @@ With [rustup](https://rustup.rs/) installed, run these commands at the repositor
 
 ```sh
 cargo run --locked -- run examples/hello.prg
+cargo run --locked -- run examples/procedures.prg
 cargo test --locked
 ```
 
-The example prints `Hello, Clipper!`. The CLI writes to standard output. Syntax and runtime diagnostics identify source lines.
+The first example prints `Hello, Clipper!`. The second prints two callee lines and one caller line. The CLI writes to standard output. Syntax and runtime diagnostics identify source lines.
 
 ## Source profile
 
-- A top-level program or one `PROCEDURE Main` without parameters.
+- One source file with top-level statements or an initial `PROCEDURE Main`, followed by optional named procedures. Calls use `DO name` or `name()` without arguments. Procedure names use their first ten characters, ignoring ASCII case. Every call gets fresh locals and returns at bare `RETURN` or the end of its body.
 - Case-insensitive ASCII names, `LOCAL` declarations before executable statements, and `:=` assignment to a local.
 - Single- or double-quoted character literals, checked signed 64-bit integers, `.T.`, `.F.`, and `NIL`.
 - Parentheses, string concatenation, integer `+`, `-`, `*`, `<`, and `>`, and same-type character, integer and logical `==`.
 - `IF` / `ELSE` / `ENDIF`, bare `RETURN`, and `?` / `??` output. `?` writes a CRLF before the values and `??` writes without a leading newline. Values are separated by one space. Scalar display uses the interpreter's simplified formatting.
 
-The source profile uses LF or CRLF line endings and supports full-line `*` comments and `&&` comments. Preprocessing, continuations, calls, arrays, loops, DBFs, work areas, the DOS screen, and executable or object-file compatibility are tracked separately.
+The source profile uses LF or CRLF line endings and supports full-line `*` comments and `&&` comments. Execution limits cover nested calls and total steps. Preprocessing, continuations, parameters, external calls, function declarations, arrays, loops, DBFs, work areas, the DOS screen, and executable or object-file compatibility are tracked separately.
 
 The initial target and evidence plan are recorded in the [profile decision](docs/adr/0001-initial-source-profile.md). See [Testing](TESTING.md) for the checks and fixture provenance.
 

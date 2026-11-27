@@ -3,53 +3,71 @@ use std::io::Write;
 use std::rc::Rc;
 
 use crate::Error;
-use crate::dialect::{Binary, Command, Expression, Statement, Value};
+use crate::dialect::{Binary, Command, Entry, Expression, Program, Statement, Value};
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_CONCAT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EXECUTION_NESTING: usize = 64;
+const MAX_EXECUTION_STEPS: usize = 100_000;
 
-pub(crate) fn run(program: &[Statement], output: &mut impl Write) -> Result<(), Error> {
+type Locals = HashMap<String, Value>;
+
+pub(crate) fn run(program: &Program, output: &mut impl Write) -> Result<(), Error> {
     let mut runtime = Runtime {
-        locals: HashMap::new(),
+        procedures: &program.procedures,
         output,
         remaining_output: MAX_OUTPUT_BYTES,
         remaining_concat: MAX_CONCAT_BYTES,
+        remaining_steps: MAX_EXECUTION_STEPS,
     };
-    runtime.block(program)?;
+    let entry = match &program.entry {
+        Entry::Inline(body) => body,
+        Entry::Main => &program.procedures["MAIN"],
+    };
+    runtime.block(entry, &mut Locals::new(), 0)?;
     Ok(())
 }
 
 struct Runtime<'a, W> {
-    locals: HashMap<String, Value>,
+    procedures: &'a HashMap<String, Vec<Statement>>,
     output: &'a mut W,
     remaining_output: usize,
     remaining_concat: usize,
+    remaining_steps: usize,
 }
 
 impl<W: Write> Runtime<'_, W> {
     /// Returns true when a RETURN stopped execution.
-    fn block(&mut self, program: &[Statement]) -> Result<bool, Error> {
+    fn block(
+        &mut self,
+        program: &[Statement],
+        locals: &mut Locals,
+        nesting: usize,
+    ) -> Result<bool, Error> {
         for statement in program {
             let line = statement.line;
+            if nesting >= MAX_EXECUTION_NESTING {
+                return Err(Error::new(line, "execution nesting limit exceeded"));
+            }
+            self.step(line)?;
             match &statement.command {
                 Command::Local(declarations) => {
                     for (name, initial) in declarations {
-                        if self.locals.contains_key(name) {
+                        if locals.contains_key(name) {
                             return Err(Error::new(line, format!("duplicate local {name}")));
                         }
                         let value = initial
                             .as_ref()
-                            .map(|expression| self.evaluate(line, expression))
+                            .map(|expression| self.evaluate(line, expression, locals))
                             .transpose()?
                             .unwrap_or(Value::Nil);
-                        self.locals.insert(name.clone(), value);
+                        locals.insert(name.clone(), value);
                     }
                 }
                 Command::Assign(name, expression) => {
-                    let value = self.evaluate(line, expression)?;
-                    let local = self
-                        .locals
+                    let value = self.evaluate(line, expression, locals)?;
+                    let local = locals
                         .get_mut(name)
                         .ok_or_else(|| Error::new(line, format!("undeclared local {name}")))?;
                     *local = value;
@@ -59,7 +77,7 @@ impl<W: Write> Runtime<'_, W> {
                         self.write(line, b"\r\n")?;
                     }
                     for (index, expression) in values.iter().enumerate() {
-                        let value = self.evaluate(line, expression)?;
+                        let value = self.evaluate(line, expression, locals)?;
                         if index > 0 {
                             self.write(line, b" ")?;
                         }
@@ -75,19 +93,34 @@ impl<W: Write> Runtime<'_, W> {
                     }
                 }
                 Command::If(condition, yes, no) => {
-                    let branch = match self.evaluate(line, condition)? {
+                    let branch = match self.evaluate(line, condition, locals)? {
                         Value::Logical(true) => yes,
                         Value::Logical(false) => no,
                         _ => return Err(Error::new(line, "IF requires a logical condition")),
                     };
-                    if self.block(branch)? {
+                    if self.block(branch, locals, nesting + 1)? {
                         return Ok(true);
                     }
+                }
+                Command::Call(name) => {
+                    let body = self
+                        .procedures
+                        .get(name)
+                        .ok_or_else(|| Error::new(line, format!("unknown procedure {name}")))?;
+                    self.block(body, &mut Locals::new(), nesting + 1)?;
                 }
                 Command::Return => return Ok(true),
             }
         }
         Ok(false)
+    }
+
+    fn step(&mut self, line: usize) -> Result<(), Error> {
+        self.remaining_steps = self
+            .remaining_steps
+            .checked_sub(1)
+            .ok_or_else(|| Error::new(line, "execution step limit exceeded"))?;
+        Ok(())
     }
 
     fn write(&mut self, line: usize, bytes: &[u8]) -> Result<(), Error> {
@@ -100,21 +133,26 @@ impl<W: Write> Runtime<'_, W> {
             .map_err(|error| Error::new(line, format!("could not write output: {error}")))
     }
 
-    fn evaluate(&mut self, line: usize, expression: &Expression) -> Result<Value, Error> {
+    fn evaluate(
+        &mut self,
+        line: usize,
+        expression: &Expression,
+        locals: &Locals,
+    ) -> Result<Value, Error> {
+        self.step(line)?;
         match expression {
             Expression::Literal(value) => Ok(value.clone()),
-            Expression::Variable(name) => self
-                .locals
+            Expression::Variable(name) => locals
                 .get(name)
                 .cloned()
                 .ok_or_else(|| Error::new(line, format!("undeclared local {name}"))),
-            Expression::Negate(value) => match self.evaluate(line, value)? {
+            Expression::Negate(value) => match self.evaluate(line, value, locals)? {
                 Value::Integer(value) => self.integer(line, value.checked_neg()),
                 _ => Err(Error::new(line, "unary minus requires an integer")),
             },
             Expression::Binary(operator, left, right) => {
-                let left = self.evaluate(line, left)?;
-                let right = self.evaluate(line, right)?;
+                let left = self.evaluate(line, left, locals)?;
+                let right = self.evaluate(line, right, locals)?;
                 match (operator, left, right) {
                     (Binary::Add, Value::Text(left), Value::Text(right)) => {
                         let size = left.len() + right.len();

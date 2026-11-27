@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::{Error, MAX_SOURCE_BYTES};
@@ -41,6 +42,7 @@ pub(crate) enum Command {
     Assign(String, Expression),
     Print(bool, Vec<Expression>),
     If(Expression, Vec<Statement>, Vec<Statement>),
+    Call(String),
     Return,
 }
 
@@ -50,7 +52,17 @@ pub(crate) struct Statement {
     pub command: Command,
 }
 
-pub(crate) fn parse(source: &str) -> Result<Vec<Statement>, Error> {
+pub(crate) enum Entry {
+    Inline(Vec<Statement>),
+    Main,
+}
+
+pub(crate) struct Program {
+    pub entry: Entry,
+    pub procedures: HashMap<String, Vec<Statement>>,
+}
+
+pub(crate) fn parse(source: &str) -> Result<Program, Error> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Error::new(1, "source size limit exceeded"));
     }
@@ -66,25 +78,50 @@ pub(crate) fn parse(source: &str) -> Result<Vec<Statement>, Error> {
         }
     }
     let mut position = 0;
-    if let Some((number, tokens)) = lines.first()
+    let entry = if let Some((line, tokens)) = lines.first()
         && leading(tokens, "PROCEDURE")
     {
-        let valid_main = matches!(&tokens[1..],
-            [Token::Word(name)] | [Token::Word(name), Token::Open, Token::Close]
-            if name.eq_ignore_ascii_case("MAIN"));
-        if !valid_main {
+        if procedure_name(tokens, *line)? != "MAIN" {
             return Err(Error::new(
-                *number,
+                *line,
                 "expected PROCEDURE Main without parameters",
             ));
         }
+        Entry::Main
+    } else {
+        Entry::Inline(block(&lines, &mut position, 0)?)
+    };
+    let mut procedures = HashMap::new();
+    while let Some((line, tokens)) = lines.get(position) {
+        if !leading(tokens, "PROCEDURE") {
+            return Err(Error::new(*line, "unexpected ELSE or ENDIF"));
+        }
+        let name = procedure_name(tokens, *line)?;
         position += 1;
+        let body = block(&lines, &mut position, 0)?;
+        if procedures.insert(name.clone(), body).is_some() {
+            return Err(Error::new(*line, format!("duplicate procedure {name}")));
+        }
     }
-    let result = block(&lines, &mut position, 0)?;
-    if let Some((line, _)) = lines.get(position) {
-        return Err(Error::new(*line, "unexpected ELSE or ENDIF"));
+    Ok(Program { entry, procedures })
+}
+
+fn procedure_name(tokens: &[Token<'_>], line: usize) -> Result<String, Error> {
+    match &tokens[1..] {
+        [Token::Word(name)] | [Token::Word(name), Token::Open, Token::Close] => {
+            Ok(procedure_symbol(name))
+        }
+        _ => Err(Error::new(
+            line,
+            "expected a procedure name without parameters",
+        )),
     }
-    Ok(result)
+}
+
+fn procedure_symbol(name: &str) -> String {
+    const SIGNIFICANT_BYTES: usize = 10;
+    // The lexer recognizes only ASCII identifiers.
+    name[..name.len().min(SIGNIFICANT_BYTES)].to_ascii_uppercase()
 }
 
 fn leading(tokens: &[Token<'_>], word: &str) -> bool {
@@ -98,7 +135,7 @@ fn block(
 ) -> Result<Vec<Statement>, Error> {
     let mut statements = Vec::new();
     while let Some((line, tokens)) = lines.get(*position) {
-        if leading(tokens, "ELSE") || leading(tokens, "ENDIF") {
+        if leading(tokens, "ELSE") || leading(tokens, "ENDIF") || leading(tokens, "PROCEDURE") {
             break;
         }
         *position += 1;
@@ -149,6 +186,8 @@ fn block(
             Command::Local(locals)
         } else if leading(tokens, "RETURN") {
             Command::Return
+        } else if leading(tokens, "DO") && matches!(tokens.get(1), Some(Token::Word(_))) {
+            Command::Call(procedure_symbol(&cursor.name()?))
         } else if let Token::Print(newline) = tokens[0] {
             let mut values = Vec::new();
             if cursor.position < tokens.len() {
@@ -163,13 +202,16 @@ fn block(
         } else {
             cursor.position = 0;
             let name = cursor.name()?;
-            if !cursor.take(&Token::Assign) {
+            if cursor.take(&Token::Assign) {
+                Command::Assign(name, cursor.expression(0, 0)?)
+            } else if cursor.take(&Token::Open) && cursor.take(&Token::Close) {
+                Command::Call(procedure_symbol(&name))
+            } else {
                 return Err(Error::new(
                     *line,
-                    "expected supported command or := assignment",
+                    "expected supported command, := assignment, or argumentless procedure call",
                 ));
             }
-            Command::Assign(name, cursor.expression(0, 0)?)
         };
         cursor.finish()?;
         statements.push(Statement {
