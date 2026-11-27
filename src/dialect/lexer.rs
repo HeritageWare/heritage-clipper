@@ -1,0 +1,113 @@
+use crate::Error;
+
+const MAX_LINE_BYTES: usize = 4096;
+const MAX_TOKENS: usize = 256;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Token<'a> {
+    Word(&'a str),
+    Text(&'a str),
+    Integer(i64),
+    Logical(bool),
+    Nil,
+    Print(bool),
+    Assign,
+    Equal,
+    Less,
+    Greater,
+    Plus,
+    Minus,
+    Times,
+    Open,
+    Close,
+    Comma,
+}
+
+pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, Error> {
+    let invalid = |message| Error::new(number, message);
+    if line.len() > MAX_LINE_BYTES {
+        return Err(invalid("line size limit exceeded"));
+    }
+    if !line.is_ascii()
+        || line
+            .as_bytes()
+            .iter()
+            .any(|&byte| byte < 0x20 && byte != b'\t')
+    {
+        return Err(invalid(
+            "source requires printable ASCII or horizontal tabs",
+        ));
+    }
+    let mut tokens = Vec::new();
+    line = line.trim_ascii_start();
+    if line.starts_with('*') {
+        return Ok(tokens);
+    }
+    while !line.is_empty() && !line.starts_with("&&") {
+        if tokens.len() == MAX_TOKENS {
+            return Err(invalid("token limit exceeded"));
+        }
+        let bytes = line.as_bytes();
+        let first = bytes[0];
+        let (token, length) = match first {
+            b'\'' | b'"' => {
+                let end = bytes[1..]
+                    .iter()
+                    .position(|&byte| byte == first)
+                    .map(|index| index + 1)
+                    .ok_or_else(|| invalid("unterminated character literal"))?;
+                (Token::Text(&line[1..end]), end + 1)
+            }
+            b'0'..=b'9' => {
+                let length = bytes
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                let number = line[..length]
+                    .parse()
+                    .map_err(|_| invalid("integer literal is outside the supported range"))?;
+                (Token::Integer(number), length)
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let length = bytes
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+                    .count();
+                let word = &line[..length];
+                if word.eq_ignore_ascii_case("NIL") {
+                    (Token::Nil, length)
+                } else {
+                    (Token::Word(word), length)
+                }
+            }
+            b'.' if line
+                .get(..3)
+                .is_some_and(|text| text.eq_ignore_ascii_case(".T.")) =>
+            {
+                (Token::Logical(true), 3)
+            }
+            b'.' if line
+                .get(..3)
+                .is_some_and(|text| text.eq_ignore_ascii_case(".F.")) =>
+            {
+                (Token::Logical(false), 3)
+            }
+            b'?' if line.starts_with("??") => (Token::Print(false), 2),
+            b'?' => (Token::Print(true), 1),
+            b':' if line.starts_with(":=") => (Token::Assign, 2),
+            b'=' if line.starts_with("==") => (Token::Equal, 2),
+            b'<' => (Token::Less, 1),
+            b'>' => (Token::Greater, 1),
+            b'+' => (Token::Plus, 1),
+            b'-' => (Token::Minus, 1),
+            b'*' => (Token::Times, 1),
+            b'(' => (Token::Open, 1),
+            b')' => (Token::Close, 1),
+            b',' => (Token::Comma, 1),
+            _ => return Err(invalid("unsupported source token")),
+        };
+        tokens.push(token);
+        line = line[length..].trim_ascii_start();
+    }
+    Ok(tokens)
+}

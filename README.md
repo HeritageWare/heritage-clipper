@@ -1,18 +1,29 @@
 # HeritageWare Clipper
 
-Independent source-compatible Clipper compiler and runtime for modern platforms.
+Independent source interpreter for an initial CA-Clipper 5.2e DOS compatibility target. The current profile runs small ASCII PRGs with one entry procedure. Exact 5.2e behavior remains unverified.
 
-The initial target is source behavior for a selected Clipper release. Summer '87 and CA-Clipper 5.2e are research candidates. Original DOS executable and object-file ABI compatibility are separate concerns.
+## Run from a checkout
 
-**Status:** Foundation setup. No implementation or conformance results have been published.
+With [rustup](https://rustup.rs/) installed, run these commands at the repository root. The toolchain file pins Rust 1.99.1.
 
-## First milestone
+```sh
+cargo run --locked -- run examples/hello.prg
+cargo test --locked
+```
 
-Compare Harbour and xHarbour against lawful original evidence, review component licenses, and select a release and implementation approach in an ADR.
+The example prints `Hello, Clipper!`. The CLI writes to standard output. Syntax and runtime diagnostics identify source lines.
 
-See the [Foundation roadmap](https://github.com/heritageware/foundation/blob/main/ROADMAP.md), [compatibility policy](https://github.com/heritageware/foundation/blob/main/COMPATIBILITY.md), and [conformance plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
+## Source profile
 
-This project is independent of the original vendors. Product names identify historical compatibility targets.
+- A top-level program or one `PROCEDURE Main` without parameters.
+- Case-insensitive ASCII names, `LOCAL` declarations before executable statements, and `:=` assignment to a local.
+- Single- or double-quoted character literals, checked signed 64-bit integers, `.T.`, `.F.`, and `NIL`.
+- Parentheses, string concatenation, integer `+`, `-`, `*`, `<`, and `>`, and same-type character, integer and logical `==`.
+- `IF` / `ELSE` / `ENDIF`, bare `RETURN`, and `?` / `??` output. `?` writes a CRLF before the values and `??` writes without a leading newline. Values are separated by one space. Scalar display uses the interpreter's simplified formatting.
+
+The source profile uses LF or CRLF line endings and supports full-line `*` comments and `&&` comments. Preprocessing, continuations, calls, arrays, loops, DBFs, work areas, the DOS screen, and executable or object-file compatibility are tracked separately.
+
+The initial target and evidence plan are recorded in the [profile decision](docs/adr/0001-initial-source-profile.md). See [Testing](TESTING.md) for the checks and fixture provenance.
 
 ## License
 
