@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::{Error, MAX_SOURCE_BYTES};
@@ -9,6 +9,7 @@ use lexer::{Token, tokenize};
 const MAX_STATEMENTS: usize = 4096;
 const MAX_NESTING: usize = 32;
 const MAX_EXPRESSION_NESTING: usize = 64;
+const MAX_PROCEDURE_ARGUMENTS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Value {
@@ -32,6 +33,7 @@ pub(crate) enum Binary {
 pub(crate) enum Expression {
     Literal(Value),
     Variable(String),
+    Call(String, Vec<Argument>),
     Negate(Box<Self>),
     Binary(Binary, Box<Self>, Box<Self>),
 }
@@ -42,8 +44,15 @@ pub(crate) enum Command {
     Assign(String, Expression),
     Print(bool, Vec<Expression>),
     If(Expression, Vec<Statement>, Vec<Statement>),
-    Call(String),
-    Return,
+    Call(String, Vec<Argument>),
+    Return(Option<Expression>),
+}
+
+#[derive(Debug)]
+pub(crate) enum Argument {
+    Value(Expression),
+    Reference(String),
+    Omitted,
 }
 
 #[derive(Debug)]
@@ -59,7 +68,12 @@ pub(crate) enum Entry {
 
 pub(crate) struct Program {
     pub entry: Entry,
-    pub procedures: HashMap<String, Vec<Statement>>,
+    pub procedures: HashMap<String, Procedure>,
+}
+
+pub(crate) struct Procedure {
+    pub parameters: Vec<String>,
+    pub body: Vec<Statement>,
 }
 
 pub(crate) fn parse(source: &str) -> Result<Program, Error> {
@@ -79,43 +93,90 @@ pub(crate) fn parse(source: &str) -> Result<Program, Error> {
     }
     let mut position = 0;
     let entry = if let Some((line, tokens)) = lines.first()
-        && leading(tokens, "PROCEDURE")
+        && declaration(tokens)
     {
-        if procedure_name(tokens, *line)? != "MAIN" {
+        if !matches!(tokens.get(1), Some(Token::Word(name)) if name.eq_ignore_ascii_case("MAIN")) {
             return Err(Error::new(
                 *line,
-                "expected PROCEDURE Main without parameters",
+                "expected PROCEDURE Main or FUNCTION Main",
             ));
         }
         Entry::Main
     } else {
-        Entry::Inline(block(&lines, &mut position, 0)?)
+        Entry::Inline(routine_body(&lines, &mut position, &[])?)
     };
     let mut procedures = HashMap::new();
     while let Some((line, tokens)) = lines.get(position) {
-        if !leading(tokens, "PROCEDURE") {
+        if !declaration(tokens) {
             return Err(Error::new(*line, "unexpected ELSE or ENDIF"));
         }
-        let name = procedure_name(tokens, *line)?;
+        let (name, parameters) = procedure_header(tokens, *line)?;
         position += 1;
-        let body = block(&lines, &mut position, 0)?;
-        if procedures.insert(name.clone(), body).is_some() {
-            return Err(Error::new(*line, format!("duplicate procedure {name}")));
+        let body = routine_body(&lines, &mut position, &parameters)?;
+        if procedures
+            .insert(name.clone(), Procedure { parameters, body })
+            .is_some()
+        {
+            let kind = if leading(tokens, "FUNCTION") {
+                "function"
+            } else {
+                "procedure"
+            };
+            return Err(Error::new(*line, format!("duplicate {kind} {name}")));
         }
     }
     Ok(Program { entry, procedures })
 }
 
-fn procedure_name(tokens: &[Token<'_>], line: usize) -> Result<String, Error> {
-    match &tokens[1..] {
-        [Token::Word(name)] | [Token::Word(name), Token::Open, Token::Close] => {
-            Ok(procedure_symbol(name))
+fn routine_body(
+    lines: &[(usize, Vec<Token<'_>>)],
+    position: &mut usize,
+    parameters: &[String],
+) -> Result<Vec<Statement>, Error> {
+    let body = block(lines, position, 0)?;
+    let mut names: HashSet<_> = parameters.iter().map(String::as_str).collect();
+    for statement in &body {
+        let Command::Local(declarations) = &statement.command else {
+            break;
+        };
+        for (name, _) in declarations {
+            if !names.insert(name.as_str()) {
+                return Err(Error::new(
+                    statement.line,
+                    format!("duplicate local {name}"),
+                ));
+            }
         }
-        _ => Err(Error::new(
-            line,
-            "expected a procedure name without parameters",
-        )),
     }
+    Ok(body)
+}
+
+fn procedure_header(tokens: &[Token<'_>], line: usize) -> Result<(String, Vec<String>), Error> {
+    let mut cursor = Cursor {
+        line,
+        tokens,
+        position: 1,
+    };
+    let name = procedure_symbol(&cursor.name()?);
+    let mut parameters = Vec::new();
+    if cursor.take(&Token::Open) && !cursor.take(&Token::Close) {
+        loop {
+            if parameters.len() == MAX_PROCEDURE_ARGUMENTS {
+                return Err(Error::new(line, "procedure parameter limit exceeded"));
+            }
+            let parameter = cursor.name()?;
+            if parameters.contains(&parameter) {
+                return Err(Error::new(line, format!("duplicate parameter {parameter}")));
+            }
+            parameters.push(parameter);
+            if !cursor.take(&Token::Comma) {
+                break;
+            }
+        }
+        cursor.close_parenthesis()?;
+    }
+    cursor.finish()?;
+    Ok((name, parameters))
 }
 
 fn procedure_symbol(name: &str) -> String {
@@ -128,6 +189,10 @@ fn leading(tokens: &[Token<'_>], word: &str) -> bool {
     matches!(tokens.first(), Some(Token::Word(actual)) if actual.eq_ignore_ascii_case(word))
 }
 
+fn declaration(tokens: &[Token<'_>]) -> bool {
+    leading(tokens, "PROCEDURE") || leading(tokens, "FUNCTION")
+}
+
 fn block(
     lines: &[(usize, Vec<Token<'_>>)],
     position: &mut usize,
@@ -135,7 +200,7 @@ fn block(
 ) -> Result<Vec<Statement>, Error> {
     let mut statements = Vec::new();
     while let Some((line, tokens)) = lines.get(*position) {
-        if leading(tokens, "ELSE") || leading(tokens, "ENDIF") || leading(tokens, "PROCEDURE") {
+        if leading(tokens, "ELSE") || leading(tokens, "ENDIF") || declaration(tokens) {
             break;
         }
         *position += 1;
@@ -185,9 +250,18 @@ fn block(
             }
             Command::Local(locals)
         } else if leading(tokens, "RETURN") {
-            Command::Return
+            let value = (cursor.position < tokens.len())
+                .then(|| cursor.expression(0, 0))
+                .transpose()?;
+            Command::Return(value)
         } else if leading(tokens, "DO") && matches!(tokens.get(1), Some(Token::Word(_))) {
-            Command::Call(procedure_symbol(&cursor.name()?))
+            let name = procedure_symbol(&cursor.name()?);
+            let arguments = if cursor.take_word("WITH") {
+                cursor.arguments(true, 0)?
+            } else {
+                Vec::new()
+            };
+            Command::Call(name, arguments)
         } else if let Token::Print(newline) = tokens[0] {
             let mut values = Vec::new();
             if cursor.position < tokens.len() {
@@ -204,12 +278,13 @@ fn block(
             let name = cursor.name()?;
             if cursor.take(&Token::Assign) {
                 Command::Assign(name, cursor.expression(0, 0)?)
-            } else if cursor.take(&Token::Open) && cursor.take(&Token::Close) {
-                Command::Call(procedure_symbol(&name))
+            } else if cursor.take(&Token::Open) {
+                let arguments = cursor.parenthesized_arguments(0)?;
+                Command::Call(procedure_symbol(&name), arguments)
             } else {
                 return Err(Error::new(
                     *line,
-                    "expected supported command, := assignment, or argumentless procedure call",
+                    "expected supported command, := assignment, or procedure call",
                 ));
             }
         };
@@ -268,6 +343,63 @@ impl Cursor<'_> {
         }
     }
 
+    fn take_word(&mut self, word: &str) -> bool {
+        if leading(&self.tokens[self.position..], word) {
+            self.position += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parenthesized_arguments(&mut self, depth: usize) -> Result<Vec<Argument>, Error> {
+        if self.take(&Token::Close) {
+            return Ok(Vec::new());
+        }
+        let arguments = self.arguments(false, depth)?;
+        self.close_parenthesis()?;
+        Ok(arguments)
+    }
+
+    fn arguments(&mut self, command_form: bool, depth: usize) -> Result<Vec<Argument>, Error> {
+        if self.position == self.tokens.len() {
+            return Err(Error::new(self.line, "expected procedure argument"));
+        }
+        let mut arguments = Vec::new();
+        loop {
+            if arguments.len() == MAX_PROCEDURE_ARGUMENTS {
+                return Err(Error::new(self.line, "procedure argument limit exceeded"));
+            }
+            let argument = match self.tokens.get(self.position) {
+                None | Some(Token::Comma | Token::Close) => Argument::Omitted,
+                _ => {
+                    let start = self.position;
+                    match self.expression(0, depth)? {
+                        Expression::Variable(name)
+                            if command_form && self.position == start + 1 =>
+                        {
+                            Argument::Reference(name)
+                        }
+                        expression => Argument::Value(expression),
+                    }
+                }
+            };
+            arguments.push(argument);
+            if !self.take(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(arguments)
+    }
+
+    fn close_parenthesis(&mut self) -> Result<(), Error> {
+        if self.take(&Token::Close) {
+            Ok(())
+        } else {
+            Err(Error::new(self.line, "missing closing parenthesis"))
+        }
+    }
+
     fn finish(&self) -> Result<(), Error> {
         if self.position != self.tokens.len() {
             return Err(Error::new(
@@ -289,13 +421,18 @@ impl Cursor<'_> {
             Some(Token::Integer(value)) => Expression::Literal(Value::Integer(*value)),
             Some(Token::Logical(value)) => Expression::Literal(Value::Logical(*value)),
             Some(Token::Nil) => Expression::Literal(Value::Nil),
-            Some(Token::Word(name)) => Expression::Variable(name.to_ascii_uppercase()),
+            Some(Token::Word(name)) => {
+                if self.take(&Token::Open) {
+                    let arguments = self.parenthesized_arguments(depth + 1)?;
+                    Expression::Call(procedure_symbol(name), arguments)
+                } else {
+                    Expression::Variable(name.to_ascii_uppercase())
+                }
+            }
             Some(Token::Minus) => Expression::Negate(Box::new(self.expression(4, depth + 1)?)),
             Some(Token::Open) => {
                 let value = self.expression(0, depth + 1)?;
-                if !self.take(&Token::Close) {
-                    return Err(Error::new(self.line, "missing closing parenthesis"));
-                }
+                self.close_parenthesis()?;
                 value
             }
             _ => return Err(Error::new(self.line, "expected expression")),

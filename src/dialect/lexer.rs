@@ -35,7 +35,7 @@ pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, 
             .any(|&byte| byte < 0x20 && byte != b'\t')
     {
         return Err(invalid(
-            "source requires printable ASCII or horizontal tabs",
+            "source requires ASCII without control bytes below 0x20 except horizontal tabs",
         ));
     }
     let mut tokens = Vec::new();
