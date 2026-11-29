@@ -7,7 +7,10 @@ use crate::{Error, MAX_SOURCE_BYTES};
 mod database;
 mod lexer;
 pub(crate) mod preprocessor;
-pub(crate) use database::{DatabaseCommand, FieldTarget, Navigation, parse_index_expression};
+pub(crate) use database::{
+    DatabaseCommand, FieldTarget, Navigation, RecordScope, ScopeRange, TransferFormat,
+    parse_index_expression,
+};
 use lexer::{Token, tokenize};
 
 const MAX_STATEMENTS: usize = 4096;
@@ -17,10 +20,13 @@ const MAX_PROCEDURE_ARGUMENTS: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Binary {
+    And,
+    Or,
     Add,
     Subtract,
     Multiply,
     Equal,
+    ExactEqual,
     NotEqual,
     Less,
     LessEqual,
@@ -38,7 +44,9 @@ pub(crate) enum Expression {
     Block(Vec<String>, Rc<Self>),
     Member(Box<Self>, String, Option<Vec<Argument>>),
     Call(String, Vec<Argument>),
+    Assign(Box<Self>, Box<Self>),
     Negate(Box<Self>),
+    Not(Box<Self>),
     Binary(Binary, Box<Self>, Box<Self>),
 }
 
@@ -277,7 +285,7 @@ fn block(
             tokens,
             position: 1,
         };
-        let command = if leading(tokens, "IF") {
+        let command = if leading(tokens, "IF") && !inline_if(tokens) {
             if depth == MAX_NESTING {
                 return Err(Error::new(*line, "statement nesting limit exceeded"));
             }
@@ -443,6 +451,23 @@ fn block(
         });
     }
     Ok(statements)
+}
+
+fn inline_if(tokens: &[Token<'_>]) -> bool {
+    if !matches!(tokens.get(1), Some(Token::Open)) {
+        return false;
+    }
+    let mut depth = 0;
+    for token in &tokens[2..] {
+        match token {
+            Token::Open | Token::Brace | Token::Bracket => depth += 1,
+            Token::Close if depth == 0 => break,
+            Token::Close | Token::EndBrace | Token::EndBracket => depth -= 1,
+            Token::Comma if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn consume(
@@ -685,7 +710,8 @@ impl Cursor<'_> {
                 }
             }
             Some(Token::Brace) => self.brace_expression(depth + 1)?,
-            Some(Token::Minus) => Expression::Negate(Box::new(self.expression(4, depth + 1)?)),
+            Some(Token::Minus) => Expression::Negate(Box::new(self.expression(6, depth + 1)?)),
+            Some(Token::Not) => Expression::Not(Box::new(self.expression(3, depth + 1)?)),
             Some(Token::Open) => {
                 let value = self.expression(0, depth + 1)?;
                 self.close_parenthesis()?;
@@ -710,15 +736,18 @@ impl Cursor<'_> {
                 continue;
             }
             let (precedence, operator) = match self.tokens.get(self.position) {
-                Some(Token::Equal) => (1, Binary::Equal),
-                Some(Token::NotEqual) => (1, Binary::NotEqual),
-                Some(Token::Less) => (1, Binary::Less),
-                Some(Token::LessEqual) => (1, Binary::LessEqual),
-                Some(Token::Greater) => (1, Binary::Greater),
-                Some(Token::GreaterEqual) => (1, Binary::GreaterEqual),
-                Some(Token::Plus) => (2, Binary::Add),
-                Some(Token::Minus) => (2, Binary::Subtract),
-                Some(Token::Times) => (3, Binary::Multiply),
+                Some(Token::Or) => (1, Binary::Or),
+                Some(Token::And) => (2, Binary::And),
+                Some(Token::Equal) => (3, Binary::Equal),
+                Some(Token::ExactEqual) => (3, Binary::ExactEqual),
+                Some(Token::NotEqual) => (3, Binary::NotEqual),
+                Some(Token::Less) => (3, Binary::Less),
+                Some(Token::LessEqual) => (3, Binary::LessEqual),
+                Some(Token::Greater) => (3, Binary::Greater),
+                Some(Token::GreaterEqual) => (3, Binary::GreaterEqual),
+                Some(Token::Plus) => (4, Binary::Add),
+                Some(Token::Minus) => (4, Binary::Subtract),
+                Some(Token::Times) => (5, Binary::Multiply),
                 _ => break,
             };
             if precedence < minimum {
@@ -749,7 +778,18 @@ impl Cursor<'_> {
                 }
                 self.require(&Token::Pipe, "missing closing codeblock pipe")?;
             }
-            Expression::Block(params, Rc::new(self.expression(0, depth)?))
+            let mut expression = self.expression(0, depth)?;
+            if self.take(&Token::Assign) {
+                if !matches!(
+                    expression,
+                    Expression::Variable(_) | Expression::Field(..) | Expression::Subscript(..)
+                ) {
+                    return Err(Error::new(self.line, "expected an assignable expression"));
+                }
+                expression =
+                    Expression::Assign(Box::new(expression), Box::new(self.expression(0, depth)?));
+            }
+            Expression::Block(params, Rc::new(expression))
         } else {
             let mut items = Vec::new();
             if self.take(&Token::EndBrace) {

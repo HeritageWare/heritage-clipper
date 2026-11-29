@@ -68,3 +68,13 @@ The work-area tests switch between two index orders and physical order, exercise
 Console tests assert browse screen cells, scrolling, selected records, and byte-exact memo changes. They cover editor save, cancellation, read-only mode, exhausted input, and preservation of existing line endings. Debugger tests inspect headless frames while stepping, resuming, toggling and hitting breakpoints, and stopping at `ALTD()`. They also inspect caller locals and verify that resume restores the program's screen.
 
 The [browse and memo walkthrough](README.md#browse-related-records-and-edit-a-note) and [debugger walkthrough](README.md#source-debugger) use the same original demo and scripted input. The demo, key script, and inline tests use independently authored, synthetic fixtures distributed under Apache-2.0. The Stage 3D source and console behavior carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. CA-Clipper 5.3 documentation provides historical interface context. The bundle and debugger UI tests cover Heritage Extensions. [SET ORDER](https://harbour.github.io/doc/clc53.html#set-order-cmd) · [SET RELATION](https://harbour.github.io/doc/clc53.html#set-relation-cmd) · [DBEDIT()](https://harbour.github.io/doc/clc53.html#dbedit) · [MEMOEDIT()](https://harbour.github.io/doc/clc53.html#memoedit) · [ALTD()](https://harbour.github.io/doc/clc53.html#altd)
+
+## Stage 4D checks
+
+```sh
+cargo test --locked --test stage_4d
+```
+
+The evaluator tests cover byte positions and character conversion, signed rounding and decimal math, date names, array sharing and recursive cloning, codeblock calls, lazy conditionals, memo files, and line wrapping. Database tests check per-area filters in indexed traversal, record scopes, aggregates, native DBF and memo transfer, SDF and delimited bytes, failed imports, and reopened indexes after `PACK` and `ZAP`.
+
+Stage 4D uses independently authored, synthetic fixtures under Apache-2.0 and carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. Published CA-Clipper 5.3 documentation guides overlapping behavior. [AScan()](https://harbour.github.io/doc/clc53.html#ascan) · [MemoLine()](https://harbour.github.io/doc/clc53.html#memoline) · [COPY TO](https://harbour.github.io/doc/clc53.html#copy-to-cmd) · [APPEND FROM](https://harbour.github.io/doc/clc53.html#append-from-cmd) · [dbEval()](https://harbour.github.io/doc/clc53.html#dbeval) · [PACK](https://harbour.github.io/doc/clc53.html#pack-cmd) · [ZAP](https://harbour.github.io/doc/clc53.html#zap-cmd)

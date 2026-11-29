@@ -139,7 +139,7 @@ impl Picture {
     ) -> Result<Self, Error> {
         let (functions, mask) = Functions::parse(line, spec)?;
         let (kind, rules) = match value {
-            Value::Text(value) => {
+            Value::Text(value) | Value::Memo(value) => {
                 let rules = if mask.is_empty() {
                     vec![Rule::Any; value.len()]
                 } else {
@@ -308,7 +308,7 @@ impl Picture {
     pub fn buffer(&self, value: &Value, editing: bool) -> Vec<u8> {
         let mut bytes = self.empty_buffer();
         match (&self.kind, value) {
-            (Kind::Text, Value::Text(value)) => {
+            (Kind::Text, Value::Text(value) | Value::Memo(value)) => {
                 let mut input = value.iter().copied();
                 for (rule, output) in self.rules.iter().zip(&mut bytes) {
                     if matches!(rule, Rule::Literal(_)) {

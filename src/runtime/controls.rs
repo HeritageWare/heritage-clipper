@@ -34,9 +34,11 @@ impl Runtime<'_, '_, '_> {
         let array = array_id(line, &args[4])?;
         let items = self.arrays[array]
             .iter()
-            .take_while(|value| !matches!(value, Value::Text(text) if text.is_empty()))
+            .take_while(
+                |value| !matches!(value, Value::Text(text) | Value::Memo(text) if text.is_empty()),
+            )
             .map(|value| match value {
-                Value::Text(text) => Ok(Rc::clone(text)),
+                Value::Text(text) | Value::Memo(text) => Ok(Rc::clone(text)),
                 _ => Err(Error::new(line, "ACHOICE items must be character values")),
             })
             .collect::<Result<Vec<_>, _>>()?;

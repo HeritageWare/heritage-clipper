@@ -45,7 +45,7 @@ struct KeySpec {
 impl KeySpec {
     fn from_value(line: usize, value: &Value) -> Result<Self, Error> {
         let (kind, width, decimals) = match value {
-            Value::Text(bytes) => (KeyKind::Text, bytes.len().max(1), 0),
+            Value::Text(bytes) | Value::Memo(bytes) => (KeyKind::Text, bytes.len().max(1), 0),
             Value::Date(_) => (KeyKind::Date, 8, 0),
             value => {
                 let numeric = value.numeric().ok_or_else(|| {
@@ -71,7 +71,7 @@ impl KeySpec {
 
     fn encode(self, line: usize, value: &Value, prefix: bool) -> Result<Vec<u8>, Error> {
         match (self.kind, value) {
-            (KeyKind::Text, Value::Text(text)) => {
+            (KeyKind::Text, Value::Text(text) | Value::Memo(text)) => {
                 if prefix {
                     return Ok(text.to_vec());
                 }

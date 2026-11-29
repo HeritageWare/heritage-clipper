@@ -2,12 +2,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::date::{Date, DateSettings};
+use super::stdlib;
 use super::{Locals, Runtime, Value, number, text};
 use crate::Error;
 use crate::dialect::Expression;
 
 const MAX_ARRAY_ITEMS: usize = 65_536;
-const MAX_ARRAY_SLOTS: usize = 262_144;
+pub(super) const MAX_ARRAY_SLOTS: usize = 262_144;
 const MAX_CAPTURED_SLOTS: usize = 262_144;
 
 #[derive(Clone)]
@@ -49,7 +50,8 @@ pub(super) fn extension(name: &str) -> bool {
             | "DOW"
             | "DATE"
             | "EMPTY"
-    )
+            | "DBEVAL"
+    ) || stdlib::arity_range(name).is_some()
 }
 
 pub(super) fn arity(
@@ -86,6 +88,7 @@ impl Runtime<'_, '_, '_> {
             "ACHOICE" => self.achoice(line, args, nesting),
             "DBEDIT" => self.dbedit(line, args, nesting),
             "MEMOEDIT" => self.memoedit(line, args),
+            "DBEVAL" => self.dbeval(line, args, nesting),
             "TBROWSEDB" | "TBCOLUMNNE" => self.new_control(line, name, args),
             "STOD" | "DTOS" | "CTOD" | "DTOC" | "YEAR" | "MONTH" | "DAY" | "DOW" => {
                 date_function(line, name, args, self.dates)
@@ -98,12 +101,15 @@ impl Runtime<'_, '_, '_> {
                 arity(line, args, 1, 1)?;
                 Ok(Value::Logical(match &args[0] {
                     Value::Nil | Value::Logical(false) | Value::Integer(0) => true,
-                    Value::Text(bytes) => bytes.trim_ascii().is_empty(),
+                    Value::Text(bytes) | Value::Memo(bytes) => bytes.trim_ascii().is_empty(),
                     Value::Decimal(value) => *value == 0.into(),
                     Value::Date(date) => date.is_empty(),
                     Value::Array(id) => self.arrays[*id].is_empty(),
                     _ => false,
                 }))
+            }
+            _ if stdlib::arity_range(name).is_some() => {
+                self.standard_function(line, name, args, nesting)
             }
             _ => self.areas.function(line, name, args),
         }

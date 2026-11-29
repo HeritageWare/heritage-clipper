@@ -1,6 +1,6 @@
 # HeritageWare Clipper
 
-Independent source interpreter targeting CA-Clipper 5.2e on DOS. The source profile runs small ASCII PRGs, supports an 80×25 CP437 text console, and reads and writes a bounded DBFNTX table profile. Stage 3D adds multi-index work areas, relations, `DBEDIT()`, and `MEMOEDIT()`. The CA-Clipper 5.2e DOS target carries `implemented-unverified` evidence for these additions. [Testing](TESTING.md#stage-3d-checks)
+Independent source interpreter targeting CA-Clipper 5.2e on DOS. The source profile runs small ASCII PRGs, supports an 80×25 CP437 text console, and reads and writes a bounded DBFNTX table profile. Stage 4D adds standard library functions, record filters, and bulk DBFNTX commands. These additions carry `implemented-unverified` evidence for CA-Clipper 5.2e DOS. [Testing](TESTING.md#stage-4d-checks)
 
 ## Run from a checkout
 
@@ -160,11 +160,19 @@ Type `6175550199`, `b7`, `1234,50`, and `01032028`, using Tab to advance. Press 
 - `INDEX ON expression TO index[.ntx]` creates and selects an ascending single-tag NTX with 1024-byte pages. `SET INDEX TO index1, index2, ...` attaches indexes in the given order, makes the first controlling, and moves to its first visible record. Bare `SET INDEX TO` detaches all indexes. `SET ORDER TO n` changes the controlling order while retaining the physical record position. Order `0` means physical order and `1` through the number of attached indexes select an index. `SEEK expression` uses the controlling index and accepts character prefixes and numeric or date keys. Record writes refresh every attached index. Attachment checks the saved keys against the current table and rebuilds stale indexes. Index key expressions support fields, literals, arithmetic, character concatenation, and a subset of deterministic string and date functions.
 - `SET RELATION TO expression INTO alias` positions the child immediately and when the active parent moves. The child uses its controlling index to seek the expression result, or uses a whole numeric result as the physical record number in order `0`. A missing match or parent EOF sets the child to EOF. Relations can chain across work areas. Bare `SET RELATION TO` clears the selected area's relation. Closing a table clears relations to and from that work area.
 
+## Stage 4D standard library and bulk commands
+
+- Character and numeric functions include `AT()`, `RAT()`, `STRTRAN()`, `STUFF()`, `PADL()`, `PADR()`, `PADC()`, `REPLICATE()`, `SPACE()`, `SUBSTR()`, `LEFT()`, `RIGHT()`, `ASC()`, `CHR()`, `LTRIM()`, `RTRIM()`, `ALLTRIM()`, `UPPER()`, `LOWER()`, `STR()`, `VAL()`, `TRANSFORM()`, `ABS()`, `INT()`, `ROUND()`, `MAX()`, `MIN()`, `SQRT()`, `MOD()`, `EXP()`, and `LOG()`. `CDOW()` and `CMONTH()` return English date names.
+- `LEN()` handles characters, memo values, and arrays. Array operations include `AEVAL()`, `ASCAN()`, `ASORT()`, `ACOPY()`, `AFILL()`, `AINS()`, `ADEL()`, `ASIZE()`, `ACLONE()`, `ATAIL()`, and `AADD()`. `IIF()` and `IF()` evaluate only the selected branch. `VALTYPE()` and `EMPTY()` inspect values. `FILE()`, `MEMOREAD()`, and `MEMOWRIT()` resolve relative paths from the program data directory. `MEMOLINE()` and `MLCOUNT()` support wrapped display lines and tab expansion.
+- `SET FILTER TO expression` sets a filter in the selected work area. Bare `SET FILTER TO` clears it. `GO TOP`, `GO BOTTOM`, `SKIP`, `LOCATE`, `DBEVAL()`, `LIST`, `COUNT`, `SUM`, and `AVERAGE` honor the filter alongside `SET DELETED` and the controlling order. `COUNT TO n`, `SUM expression TO n`, and `AVERAGE expression TO n` assign results to variables. `SUM` and `AVERAGE` accept comma-separated expression and result lists.
+- `COPY TO file [FOR expression]` exports visible records to a new DBF. `APPEND FROM file [FOR expression]` imports matching fields into the active table and evaluates its condition against source rows. Both accept `SDF` for fixed-width text, `DELIMITED` for comma-separated fields, `DELIMITED WITH character` for a custom quote character, and `DELIMITED WITH BLANK` for space-separated fields. Text formats omit memo fields and use DOS record and EOF markers. Native transfers include memo values and keep deletion flags when `SET DELETED` is off.
+- `PACK` removes deleted DBF records and positions at the first logical record. `ZAP` empties the DBF and resets its memo file when present. Both update every attached index.
+
 <a id="b-p2-boundaries"></a>
 
 ## Profile boundaries
 
-The profile covers 32 work areas and 16 MiB per DBF, DBT, or NTX file, with up to 100,000 DBF records. Character fields retain fixed-width OEM bytes and character index keys use byte order. Each area can attach up to 15 single-tag, ascending, non-unique indexes and set one outgoing relation. Circular and additive relations, DBT block reuse, legacy multi-user locking protocols, table creation and packing, and other RDDs are outside the profile.
+The profile covers 32 work areas and 16 MiB per DBF, DBT, NTX, or bulk text file, with up to 100,000 DBF records. Character fields retain fixed-width OEM bytes and character index keys use byte order. Each area can attach up to 15 single-tag, ascending, non-unique indexes and set one outgoing relation. Circular and additive relations, DBT block reuse during normal edits and `PACK`, legacy multi-user locking protocols, standalone table creation, and other RDDs are outside the profile.
 
 `ACHOICE()` user callbacks and macro-based menu availability, general object classes, GET `WHEN` and `VALID` callbacks and custom validation messages, explicit `@` references, `PARAMETERS`, command-line parameters, external calls, and DOS `.OBJ`/`.EXE` linking and execution remain outside the profile.
 

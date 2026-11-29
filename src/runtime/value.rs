@@ -7,6 +7,7 @@ use super::date::Date;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Value {
     Text(Rc<[u8]>),
+    Memo(Rc<[u8]>),
     Integer(i64),
     Decimal(Decimal),
     Logical(bool),
@@ -79,6 +80,80 @@ impl Decimal {
             return None;
         }
         (self.units / divisor).try_into().ok()
+    }
+
+    pub(super) fn truncate(self) -> Self {
+        Self {
+            units: self.units / 10_i128.pow(self.scale),
+            scale: 0,
+        }
+    }
+
+    pub(super) fn round(self, places: i64) -> Option<Self> {
+        let removed = i64::from(self.scale).saturating_sub(places);
+        if removed <= 0 {
+            return Some(self);
+        }
+        if removed > 38 {
+            return Some(0.into());
+        }
+        let divisor = 10_i128.pow(removed as u32);
+        let quotient = self.units / divisor;
+        let remainder = self.units % divisor;
+        let rounded = quotient + remainder.signum() * i128::from(remainder.abs() >= divisor / 2);
+        if places >= 0 {
+            Some(Self {
+                units: rounded,
+                scale: places as u32,
+            })
+        } else {
+            Some(Self {
+                units: rounded.checked_mul(10_i128.pow((-places) as u32))?,
+                scale: 0,
+            })
+        }
+    }
+
+    pub(super) fn modulo(self, divisor: Self) -> Option<Self> {
+        let scale = self.scale.max(divisor.scale);
+        let left = self.aligned(scale)?;
+        let right = divisor.aligned(scale)?;
+        let mut units = if right == -1 {
+            0
+        } else {
+            left.checked_rem(right)?
+        };
+        if units != 0 && units.signum() != right.signum() {
+            units += right;
+        }
+        Some(Self { units, scale })
+    }
+
+    pub(super) fn average(self, count: i64) -> Option<Self> {
+        let divisor = i128::from(count);
+        let mut units = self.units / divisor;
+        let mut remainder = self.units % divisor;
+        let mut scale = self.scale;
+        while remainder != 0 && scale < Self::MAX_SCALE {
+            let expanded = remainder * 10;
+            let Some(next) = units
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(expanded / divisor))
+            else {
+                break;
+            };
+            units = next;
+            remainder = expanded % divisor;
+            scale += 1;
+        }
+        if remainder.abs() * 2 >= divisor {
+            units = units.checked_add(remainder.signum())?;
+        }
+        Some(Self { units, scale })
+    }
+
+    pub(super) fn as_float(self) -> f64 {
+        self.units as f64 / 10_f64.powi(self.scale as i32)
     }
 
     pub(super) fn negate(self) -> Option<Self> {

@@ -24,6 +24,7 @@ mod value;
 pub(crate) use value::{Decimal, Value};
 mod console;
 mod picture;
+mod stdlib;
 
 use builtins::Builtin;
 use console::{Console, Position, Rectangle};
@@ -176,6 +177,17 @@ impl Runtime<'_, '_, '_> {
         if procedure.is_none() && builtin.is_none() && !language::extension(name) {
             return Err(Error::new(line, format!("unknown procedure {name}")));
         }
+        if procedure.is_none() && matches!(name, "IIF" | "IF") {
+            let [condition, yes, no] = arguments else {
+                return Err(Error::new(line, "incorrect number of function arguments"));
+            };
+            let Value::Logical(condition) =
+                self.argument_value(line, condition, locals, nesting)?
+            else {
+                return Err(Error::new(line, "expected a logical value"));
+            };
+            return self.argument_value(line, if condition { yes } else { no }, locals, nesting);
+        }
         let mut slots = Vec::with_capacity(arguments.len());
         for argument in arguments {
             let slot = match argument {
@@ -220,6 +232,22 @@ impl Runtime<'_, '_, '_> {
             } else {
                 self.extension(line, name, &values, nesting)
             }
+        }
+    }
+
+    fn argument_value(
+        &mut self,
+        line: usize,
+        argument: &Argument,
+        locals: &Locals,
+        nesting: usize,
+    ) -> Result<Value, Error> {
+        match argument {
+            Argument::Value(expression) => self.evaluate(line, expression, locals, nesting),
+            Argument::Reference(name) => {
+                self.evaluate(line, &Expression::Variable(name.clone()), locals, nesting)
+            }
+            Argument::Omitted => Ok(Value::Nil),
         }
     }
 
@@ -480,7 +508,7 @@ impl Runtime<'_, '_, '_> {
         expression
             .map(
                 |expression| match self.evaluate(line, expression, locals, nesting)? {
-                    Value::Text(value) => Ok(value),
+                    Value::Text(value) | Value::Memo(value) => Ok(value),
                     _ => Err(Error::new(line, "expected a character value")),
                 },
             )
@@ -584,6 +612,15 @@ impl Runtime<'_, '_, '_> {
             Expression::Call(name, arguments) => {
                 self.invoke(line, name, arguments, locals, nesting)
             }
+            Expression::Assign(target, expression) => {
+                let value = self.evaluate(line, expression, locals, nesting)?;
+                self.assign(line, target, value.clone(), locals, nesting)?;
+                Ok(value)
+            }
+            Expression::Not(expression) => {
+                let value = self.evaluate(line, expression, locals, nesting)?;
+                Ok(Value::Logical(!logical(line, &value)?))
+            }
             Expression::Negate(value) => match self.evaluate(line, value, locals, nesting)? {
                 Value::Integer(value) => integer(line, value.checked_neg()),
                 Value::Decimal(value) => decimal(line, value.negate()),
@@ -591,9 +628,20 @@ impl Runtime<'_, '_, '_> {
             },
             Expression::Binary(operator, left, right) => {
                 let left = self.evaluate(line, left, locals, nesting)?;
+                if matches!(operator, Binary::And | Binary::Or) {
+                    if logical(line, &left)? == matches!(operator, Binary::Or) {
+                        return Ok(left);
+                    }
+                    let right = self.evaluate(line, right, locals, nesting)?;
+                    logical(line, &right)?;
+                    return Ok(right);
+                }
                 let right = self.evaluate(line, right, locals, nesting)?;
-                if let (Binary::Add, Value::Text(left), Value::Text(right)) =
-                    (operator, &left, &right)
+                if let (
+                    Binary::Add,
+                    Value::Text(left) | Value::Memo(left),
+                    Value::Text(right) | Value::Memo(right),
+                ) = (operator, &left, &right)
                 {
                     self.remaining_concat = self
                         .remaining_concat
@@ -608,7 +656,11 @@ impl Runtime<'_, '_, '_> {
 
 fn binary(line: usize, operator: Binary, left: &Value, right: &Value) -> Result<Value, Error> {
     match (operator, left, right) {
-        (Binary::Add, Value::Text(left), Value::Text(right)) => {
+        (
+            Binary::Add,
+            Value::Text(left) | Value::Memo(left),
+            Value::Text(right) | Value::Memo(right),
+        ) => {
             if left.len() + right.len() > MAX_TEXT_BYTES {
                 return Err(Error::new(line, "character value size limit exceeded"));
             }
@@ -617,16 +669,28 @@ fn binary(line: usize, operator: Binary, left: &Value, right: &Value) -> Result<
             value.extend_from_slice(right);
             Ok(Value::Text(Rc::from(value)))
         }
-        (Binary::Equal | Binary::NotEqual, Value::Nil, _)
-        | (Binary::Equal | Binary::NotEqual, _, Value::Nil) => Ok(Value::Logical(
-            matches!((left, right), (Value::Nil, Value::Nil)) == matches!(operator, Binary::Equal),
+        (Binary::Equal | Binary::ExactEqual | Binary::NotEqual, Value::Nil, _)
+        | (Binary::Equal | Binary::ExactEqual | Binary::NotEqual, _, Value::Nil) => {
+            Ok(Value::Logical(
+                matches!((left, right), (Value::Nil, Value::Nil))
+                    != matches!(operator, Binary::NotEqual),
+            ))
+        }
+        (
+            Binary::Equal | Binary::NotEqual,
+            Value::Text(a) | Value::Memo(a),
+            Value::Text(b) | Value::Memo(b),
+        ) => Ok(Value::Logical(
+            a.starts_with(b) != matches!(operator, Binary::NotEqual),
         )),
-        (Binary::Equal | Binary::NotEqual, Value::Text(a), Value::Text(b)) => {
+        (operator, Value::Text(a) | Value::Memo(a), Value::Text(b) | Value::Memo(b)) => {
             compare(line, operator, a.cmp(b))
         }
-        (Binary::Equal | Binary::NotEqual, Value::Logical(a), Value::Logical(b)) => {
-            compare(line, operator, a.cmp(b))
-        }
+        (
+            Binary::Equal | Binary::ExactEqual | Binary::NotEqual,
+            Value::Logical(a),
+            Value::Logical(b),
+        ) => compare(line, operator, a.cmp(b)),
         (Binary::Subtract, Value::Date(a), Value::Date(b)) => Ok(Value::Integer(a.difference(*b))),
         (operator, Value::Date(a), Value::Date(b)) => compare(line, operator, a.cmp(b)),
         (Binary::Add | Binary::Subtract, Value::Date(date), days)
@@ -665,7 +729,7 @@ fn numeric_binary(
 
 fn compare(line: usize, operator: Binary, ordering: std::cmp::Ordering) -> Result<Value, Error> {
     Ok(Value::Logical(match operator {
-        Binary::Equal => ordering.is_eq(),
+        Binary::Equal | Binary::ExactEqual => ordering.is_eq(),
         Binary::NotEqual => ordering.is_ne(),
         Binary::Less => ordering.is_lt(),
         Binary::LessEqual => ordering.is_le(),
@@ -702,7 +766,7 @@ fn step(line: usize, remaining: &mut usize) -> Result<(), Error> {
 
 fn display(value: &Value, dates: DateSettings) -> Cow<'_, [u8]> {
     match value {
-        Value::Text(value) => Cow::Borrowed(value),
+        Value::Text(value) | Value::Memo(value) => Cow::Borrowed(value),
         Value::Integer(value) => Cow::Owned(value.to_string().into_bytes()),
         Value::Logical(true) => Cow::Borrowed(b".T."),
         Value::Logical(false) => Cow::Borrowed(b".F."),
@@ -718,8 +782,15 @@ fn display(value: &Value, dates: DateSettings) -> Cow<'_, [u8]> {
 
 fn text(line: usize, value: &Value) -> Result<&[u8], Error> {
     match value {
-        Value::Text(text) => Ok(text),
+        Value::Text(text) | Value::Memo(text) => Ok(text),
         _ => Err(Error::new(line, "expected a character value")),
+    }
+}
+
+fn logical(line: usize, value: &Value) -> Result<bool, Error> {
+    match value {
+        Value::Logical(value) => Ok(*value),
+        _ => Err(Error::new(line, "expected a logical value")),
     }
 }
 

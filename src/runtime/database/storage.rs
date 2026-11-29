@@ -21,7 +21,7 @@ pub(super) struct Table {
     pub path: PathBuf,
     pub records: Vec<Vec<u8>>,
     header: Vec<u8>,
-    fields: Vec<Field>,
+    pub(super) fields: Vec<Field>,
     width: usize,
     eof_marker: bool,
     memo_path: PathBuf,
@@ -29,12 +29,18 @@ pub(super) struct Table {
 }
 
 #[derive(Clone)]
-struct Field {
-    name: String,
-    kind: u8,
-    start: usize,
-    length: usize,
-    decimals: usize,
+pub(super) struct Field {
+    pub name: String,
+    pub kind: u8,
+    pub start: usize,
+    pub length: usize,
+    pub decimals: usize,
+}
+
+impl Field {
+    pub fn bytes<'a>(&self, record: &'a [u8]) -> &'a [u8] {
+        &record[self.start..self.start + self.length]
+    }
 }
 
 impl Table {
@@ -159,6 +165,96 @@ impl Table {
         vec![b' '; self.width]
     }
 
+    pub fn empty_copy(&self, line: usize, path: &Path) -> Result<Self, Error> {
+        let memo_path = with_extension(path, "dbt");
+        let memo = if self.fields.iter().any(|field| field.kind == b'M') {
+            let mut memo = if memo_path
+                .try_exists()
+                .map_err(|error| io_error(line, &memo_path, error))?
+            {
+                let bytes = read(line, &memo_path)?;
+                if bytes.len() < BLOCK || !bytes.len().is_multiple_of(BLOCK) {
+                    return Err(Error::new(line, "invalid 512-byte DBT block layout"));
+                }
+                bytes
+            } else {
+                vec![0; BLOCK]
+            };
+            let blocks = (memo.len() / BLOCK) as u32;
+            memo[..4].copy_from_slice(&blocks.to_le_bytes());
+            Some(memo)
+        } else {
+            None
+        };
+        Ok(Self {
+            memo_path,
+            memo,
+            ..self.empty_records(path)
+        })
+    }
+
+    pub fn empty_records(&self, path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            records: Vec::new(),
+            header: self.header.clone(),
+            fields: self.fields.clone(),
+            width: self.width,
+            eof_marker: self.eof_marker,
+            memo_path: path.with_extension("dbt"),
+            memo: None,
+        }
+    }
+
+    pub fn append_record(
+        &mut self,
+        line: usize,
+        source: &Self,
+        record: usize,
+        fields: &[(usize, usize)],
+    ) -> Result<(), Error> {
+        let row = self.append(line)?;
+        let original = &source.records[record];
+        self.records[row][0] = original[0];
+        for &(target, from) in fields {
+            let field = &self.fields[target];
+            let from = &source.fields[from];
+            if field.kind != b'M' && field.length == from.length && field.decimals == from.decimals
+            {
+                let at = field.start;
+                self.records[row][at..at + field.length].copy_from_slice(from.bytes(original));
+            } else {
+                let value = source.read_field(line, original, from)?;
+                self.write_field(line, row, &field.clone(), &value)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn import_fields(&self, line: usize, source: &Self) -> Result<Vec<(usize, usize)>, Error> {
+        let mut fields = Vec::new();
+        for (target, field) in self.fields.iter().enumerate() {
+            let Some((index, from)) = source
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, from)| from.name == field.name)
+            else {
+                continue;
+            };
+            if field.kind != from.kind
+                && !matches!((field.kind, from.kind), (b'N', b'F') | (b'F', b'N'))
+            {
+                return Err(Error::new(
+                    line,
+                    format!("incompatible import field {}", field.name),
+                ));
+            }
+            fields.push((target, index));
+        }
+        Ok(fields)
+    }
+
     pub fn browse_columns(&self) -> Vec<(String, usize)> {
         self.fields
             .iter()
@@ -178,11 +274,16 @@ impl Table {
     }
 
     pub fn field(&self, line: usize, record: &[u8], name: &str) -> Result<Option<Value>, Error> {
-        let Some(field) = self.fields.iter().find(|field| field.name == name) else {
-            return Ok(None);
-        };
-        let bytes = &record[field.start..field.start + field.length];
-        let invalid = || Error::new(line, format!("invalid value for DBF field {name}"));
+        self.fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| self.read_field(line, record, field))
+            .transpose()
+    }
+
+    pub fn read_field(&self, line: usize, record: &[u8], field: &Field) -> Result<Value, Error> {
+        let bytes = field.bytes(record);
+        let invalid = || Error::new(line, format!("invalid value for DBF field {}", field.name));
         let value = match field.kind {
             b'C' => Value::Text(Rc::from(bytes)),
             b'N' | b'F' => {
@@ -216,10 +317,10 @@ impl Table {
                 b'F' | b'N' | b'?' | b' ' => Value::Logical(false),
                 _ => return Err(invalid()),
             },
-            b'M' => Value::Text(Rc::from(self.memo_value(line, bytes)?)),
+            b'M' => Value::Memo(Rc::from(self.memo_value(line, bytes)?)),
             _ => unreachable!(),
         };
-        Ok(Some(value))
+        Ok(value)
     }
 
     pub fn replace(
@@ -235,10 +336,21 @@ impl Table {
             .find(|field| field.name == name)
             .cloned()
             .ok_or_else(|| Error::new(line, format!("unknown DBF field {name}")))?;
+        self.write_field(line, record, &field, value)
+    }
+
+    pub fn write_field(
+        &mut self,
+        line: usize,
+        record: usize,
+        field: &Field,
+        value: &Value,
+    ) -> Result<(), Error> {
+        let name = &field.name;
         let bad_type = || Error::new(line, format!("incompatible value for DBF field {name}"));
         let mut storage = vec![b' '; field.length];
         match (field.kind, value) {
-            (b'C', Value::Text(value)) => {
+            (b'C', Value::Text(value) | Value::Memo(value)) => {
                 let length = value.len().min(field.length);
                 storage[..length].copy_from_slice(&value[..length]);
             }
@@ -252,7 +364,7 @@ impl Table {
             }
             (b'D', Value::Date(value)) => storage.copy_from_slice(&value.dbf()),
             (b'L', Value::Logical(value)) => storage[0] = if *value { b'T' } else { b'F' },
-            (b'M', Value::Text(value)) => {
+            (b'M', Value::Text(value) | Value::Memo(value)) => {
                 if self.memo_value(
                     line,
                     &self.records[record][field.start..field.start + field.length],
@@ -330,22 +442,7 @@ impl Table {
     }
 
     pub fn lock_unchanged(&self, line: usize) -> Result<TableLock, Error> {
-        // The lock stays on a stable inode while the table is atomically replaced.
-        let lock = self.path.with_extension("dbf.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock)
-            .map_err(|error| io_error(line, &lock, error))?;
-        file.try_lock().map_err(|error| {
-            Error::new(
-                line,
-                format!("could not lock {}: {error}", self.path.display()),
-            )
-        })?;
-        let guard = TableLock(file);
+        let guard = Self::lock_path(line, &self.path)?;
         if read(line, &self.path)? != self.image()
             || self
                 .memo
@@ -366,9 +463,49 @@ impl Table {
         Ok(guard)
     }
 
+    pub fn lock_path(line: usize, path: &Path) -> Result<TableLock, Error> {
+        // The lock stays on a stable inode while the table is atomically replaced.
+        let lock = path.with_extension("dbf.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .map_err(|error| io_error(line, &lock, error))?;
+        file.try_lock().map_err(|error| {
+            Error::new(line, format!("could not lock {}: {error}", path.display()))
+        })?;
+        Ok(TableLock(file))
+    }
+
     pub fn stage(&self, line: usize, previous: &Self) -> Result<(Staged, Option<Staged>), Error> {
+        self.stage_with_memo(line, self.memo != previous.memo)
+    }
+
+    pub fn stage_copy(&self, line: usize) -> Result<(Staged, Option<Staged>), Error> {
+        self.stage_with_memo(line, self.memo.is_some())
+    }
+
+    pub fn zap(&mut self) {
+        self.records.clear();
+        if let Some(memo) = &mut self.memo {
+            memo.truncate(BLOCK);
+            memo[..4].copy_from_slice(&1_u32.to_le_bytes());
+        }
+    }
+
+    pub fn memo_shrank(&self, previous: &Self) -> bool {
+        self.memo.as_ref().map_or(0, Vec::len) < previous.memo.as_ref().map_or(0, Vec::len)
+    }
+
+    fn stage_with_memo(
+        &self,
+        line: usize,
+        changed: bool,
+    ) -> Result<(Staged, Option<Staged>), Error> {
         let dbf = Staged::new(line, &self.path, &self.image())?;
-        let memo = (self.memo != previous.memo)
+        let memo = changed
             .then(|| Staged::new(line, &self.memo_path, self.memo.as_deref().unwrap()))
             .transpose()?;
         Ok((dbf, memo))

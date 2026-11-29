@@ -26,7 +26,6 @@ pub(super) enum Builtin {
     Trim,
     Upper,
     Lower,
-    Len,
     Str,
     Val,
     Transform,
@@ -50,7 +49,6 @@ impl Builtin {
             "TRIM" => Self::Trim,
             "UPPER" => Self::Upper,
             "LOWER" => Self::Lower,
-            "LEN" => Self::Len,
             "STR" => Self::Str,
             "VAL" => Self::Val,
             "TRANSFORM" => Self::Transform,
@@ -169,7 +167,6 @@ impl Builtin {
                     .collect::<Vec<_>>();
                 Ok(Value::Text(Rc::from(bytes)))
             }
-            Self::Len => Ok(Value::Integer(text(line, &args[0])?.len() as i64)),
             Self::Str => {
                 let value = numeric(line, &args[0])?;
                 let width = optional(1)

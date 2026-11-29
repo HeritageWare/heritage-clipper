@@ -22,10 +22,14 @@ pub(super) enum Token<'a> {
     Backslash,
     Logical(bool),
     Nil,
+    And,
+    Or,
+    Not,
     Print(bool),
     At,
     Assign,
     Equal,
+    ExactEqual,
     NotEqual,
     Less,
     LessEqual,
@@ -67,6 +71,17 @@ pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, 
         let first = bytes[0];
         let (token, length) = match first {
             b'\'' | b'"' => {
+                let bare_delimiter = matches!(
+                    tokens.as_slice(),
+                    [.., Token::Word(format), Token::Word(with)]
+                        if format.eq_ignore_ascii_case("DELIMITED")
+                            && with.eq_ignore_ascii_case("WITH")
+                ) && (line[1..].trim_ascii().is_empty()
+                    || line[1..].trim_ascii_start().starts_with("&&"));
+                if bare_delimiter {
+                    tokens.push(Token::Text(&line[..1]));
+                    break;
+                }
                 let end = bytes[1..]
                     .iter()
                     .position(|&byte| byte == first)
@@ -100,14 +115,34 @@ pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, 
             {
                 (Token::Logical(false), 3)
             }
+            b'.' if line
+                .get(..5)
+                .is_some_and(|text| text.eq_ignore_ascii_case(".AND.")) =>
+            {
+                (Token::And, 5)
+            }
+            b'.' if line
+                .get(..4)
+                .is_some_and(|text| text.eq_ignore_ascii_case(".OR.")) =>
+            {
+                (Token::Or, 4)
+            }
+            b'.' if line
+                .get(..5)
+                .is_some_and(|text| text.eq_ignore_ascii_case(".NOT.")) =>
+            {
+                (Token::Not, 5)
+            }
             b'?' if line.starts_with("??") => (Token::Print(false), 2),
             b'?' => (Token::Print(true), 1),
             b'@' => (Token::At, 1),
             b':' if line.starts_with(":=") => (Token::Assign, 2),
-            b'=' => (Token::Equal, if line.starts_with("==") { 2 } else { 1 }),
+            b'=' if line.starts_with("==") => (Token::ExactEqual, 2),
+            b'=' => (Token::Equal, 1),
             b'<' if line.starts_with("<=") => (Token::LessEqual, 2),
             b'>' if line.starts_with(">=") => (Token::GreaterEqual, 2),
             b'<' | b'!' if line.starts_with("<>") || line.starts_with("!=") => (Token::NotEqual, 2),
+            b'!' => (Token::Not, 1),
             b'#' => (Token::NotEqual, 1),
             b'<' => (Token::Less, 1),
             b'>' => (Token::Greater, 1),
