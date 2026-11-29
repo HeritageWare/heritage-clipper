@@ -18,6 +18,7 @@ mod controls;
 mod date;
 pub(crate) use date::DateFormat;
 mod database;
+mod debugger;
 mod language;
 mod value;
 pub(crate) use value::{Decimal, Value};
@@ -29,6 +30,7 @@ use console::{Console, Position, Rectangle};
 use controls::{Browse, Column};
 use database::WorkAreas;
 use date::DateSettings;
+use debugger::Debugger;
 use language::Codeblock;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -46,21 +48,27 @@ pub(crate) fn run(
     directory: &Path,
     output: &mut impl Write,
 ) -> Result<(), Error> {
-    execute(program, directory, Output::Batch(output))
+    execute(program, directory, Output::Batch(output), false)
 }
 
 pub(crate) fn run_console(
     program: &Program,
     directory: &Path,
     backend: &mut impl ConsoleBackend,
+    debug: bool,
 ) -> Result<ScreenBuffer, Error> {
     let mut console = Console::new(backend);
-    execute(program, directory, Output::Console(&mut console))?;
+    execute(program, directory, Output::Console(&mut console), debug)?;
     console.present(1)?;
     Ok(console.buffer)
 }
 
-fn execute(program: &Program, directory: &Path, output: Output<'_, '_>) -> Result<(), Error> {
+fn execute(
+    program: &Program,
+    directory: &Path,
+    output: Output<'_, '_>,
+    debug: bool,
+) -> Result<(), Error> {
     let mut runtime = Runtime {
         procedures: &program.procedures,
         output,
@@ -76,16 +84,19 @@ fn execute(program: &Program, directory: &Path, output: Output<'_, '_>) -> Resul
         columns: Vec::new(),
         areas: WorkAreas::new(directory),
         dates: DateSettings::default(),
+        debugger: debug.then(|| Debugger::new(&program.entry)),
     };
-    match &program.entry {
-        Entry::Inline(body) => {
-            runtime.block(body, &mut Locals::new(), 0)?;
-        }
-        Entry::Main => {
-            runtime.call(&program.procedures["MAIN"], Vec::new(), 0)?;
-        }
+    let result = match &program.entry {
+        Entry::Inline(body) => runtime.block(body, &mut Locals::new(), 0).map(|_| ()),
+        Entry::Main => runtime
+            .call(&program.procedures["MAIN"], Vec::new(), 0)
+            .map(|_| ()),
+    };
+    if runtime.debugger.is_some_and(|debugger| debugger.quit) {
+        Ok(())
+    } else {
+        result
     }
-    Ok(())
 }
 
 enum Output<'output, 'backend> {
@@ -127,6 +138,7 @@ struct Runtime<'program, 'output, 'backend> {
     columns: Vec<Column>,
     areas: WorkAreas,
     dates: DateSettings,
+    debugger: Option<Debugger>,
 }
 
 impl Runtime<'_, '_, '_> {
@@ -184,7 +196,14 @@ impl Runtime<'_, '_, '_> {
             slots.push(slot);
         }
         if let Some(procedure) = procedure {
-            self.call(procedure, slots, nesting + 1)
+            if let Some(debugger) = &mut self.debugger {
+                debugger.enter(name, line, locals);
+            }
+            let result = self.call(procedure, slots, nesting + 1);
+            if let Some(debugger) = &mut self.debugger {
+                debugger.leave();
+            }
+            result
         } else {
             let values: Vec<_> = slots
                 .into_iter()
@@ -192,10 +211,40 @@ impl Runtime<'_, '_, '_> {
                 .collect();
             if let Some(builtin) = builtin {
                 builtin.execute(line, &values, &mut self.output, self.dates)
+            } else if name == "ALTD" {
+                language::arity(line, &values, 0, 0)?;
+                if self.debugger.as_ref().is_some_and(Debugger::stops_at_altd) {
+                    self.debug_pause(line, locals)?;
+                }
+                Ok(Value::Nil)
             } else {
                 self.extension(line, name, &values, nesting)
             }
         }
+    }
+
+    fn debug_pause(&mut self, line: usize, locals: &Locals) -> Result<(), Error> {
+        if let Some(debugger) = &mut self.debugger {
+            debugger.pause(
+                self.output.console(line)?,
+                line,
+                locals,
+                self.dates,
+                &mut self.remaining_steps,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn debug_statement(&mut self, line: usize, locals: &Locals) -> Result<(), Error> {
+        if self
+            .debugger
+            .as_mut()
+            .is_some_and(|debugger| debugger.before_statement(line))
+        {
+            self.debug_pause(line, locals)?;
+        }
+        Ok(())
     }
 
     fn block(
@@ -210,6 +259,7 @@ impl Runtime<'_, '_, '_> {
                 return Err(Error::new(line, "execution nesting limit exceeded"));
             }
             step(line, &mut self.remaining_steps)?;
+            self.debug_statement(line, locals)?;
             match &statement.command {
                 Command::Local(declarations) => {
                     for (name, initial) in declarations {
@@ -269,6 +319,7 @@ impl Runtime<'_, '_, '_> {
                         }
                         let next = numeric_binary(line, Binary::Add, &slot.borrow(), &increment)?;
                         *slot.borrow_mut() = next;
+                        self.debug_statement(line, locals)?;
                     }
                 }
                 Command::Print(newline, values) => {
@@ -308,6 +359,7 @@ impl Runtime<'_, '_, '_> {
                         Flow::Exit => break,
                         flow @ Flow::Return(_) => return Ok(flow),
                     }
+                    self.debug_statement(line, locals)?;
                 },
                 Command::Exit => return Ok(Flow::Exit),
                 Command::Loop => return Ok(Flow::Loop),

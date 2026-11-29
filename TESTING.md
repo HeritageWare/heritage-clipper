@@ -51,3 +51,20 @@ cargo run --locked -- run --headless-keys examples/pictures_and_dates.keys examp
 Unit tests verify preprocessing token boundaries and match limits, Gregorian leap days, date range checks, and DBF date bytes. Batch tests exercise rule precedence, list and result markers, optional clauses, conditional headers, expansion limits, and physical line diagnostics. Picture and date tests assert exact formatted bytes, date arithmetic and comparison, and the subprocess clock override. Headless tests inspect caret movement across phone literals, a scrolled character `GET`, capitalization and first-key clearing, decimal entry, zero blanking, and valid and invalid date input. The CLI test replays the [picture and date walkthrough](README.md#pictures-and-dates).
 
 Stage 2E examples, scripted keys, and inline test fixtures are independently authored and distributed under Apache-2.0. Stage 2E carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. Historical CA-Clipper 5.3 documentation guides overlapping behavior. [Preprocessor rules](https://harbour.github.io/doc/clc53.html#pp-command-or-pp-translate) · [TRANSFORM()](https://harbour.github.io/doc/clc53.html#transform) · [GET](https://harbour.github.io/doc/clc53.html#at-get-cmd) · [SET DATE](https://harbour.github.io/doc/clc53.html#set-date-cmd) · [SET EPOCH](https://harbour.github.io/doc/clc53.html#set-epoch-cmd)
+
+## Stage 3D checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test --locked --test stage_3d
+```
+
+The bundle tests expand nested headers and rules, copy synthetic DBF, DBT, and NTX assets, remove the original source tree, and execute from an unrelated directory through both CLI entry points. They also replay headless input from a relocated bundle and verify manifest errors and source line diagnostics.
+
+The work-area tests switch between two index orders and physical order, exercise append and replacement, reopen both indexes, and obstruct the second index to verify the original DBF and first index remain readable. Relation cases cover parent navigation in indexed and physical order, deleted children, EOF propagation, chaining, clearing, closing, and rejection of cycles.
+
+Console tests assert browse screen cells, scrolling, selected records, and byte-exact memo changes. They cover editor save, cancellation, read-only mode, exhausted input, and preservation of existing line endings. Debugger tests inspect headless frames while stepping, resuming, toggling and hitting breakpoints, and stopping at `ALTD()`. They also inspect caller locals and verify that resume restores the program's screen.
+
+The [browse and memo walkthrough](README.md#browse-related-records-and-edit-a-note) and [debugger walkthrough](README.md#source-debugger) use the same original demo and scripted input. The demo, key script, and inline tests use independently authored, synthetic fixtures distributed under Apache-2.0. The Stage 3D source and console behavior carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. CA-Clipper 5.3 documentation provides historical interface context. The bundle and debugger UI tests cover Heritage Extensions. [SET ORDER](https://harbour.github.io/doc/clc53.html#set-order-cmd) · [SET RELATION](https://harbour.github.io/doc/clc53.html#set-relation-cmd) · [DBEDIT()](https://harbour.github.io/doc/clc53.html#dbedit) · [MEMOEDIT()](https://harbour.github.io/doc/clc53.html#memoedit) · [ALTD()](https://harbour.github.io/doc/clc53.html#altd)

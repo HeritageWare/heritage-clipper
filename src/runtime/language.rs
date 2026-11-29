@@ -27,6 +27,9 @@ pub(super) fn extension(name: &str) -> bool {
             | "ASIZE"
             | "EVAL"
             | "ACHOICE"
+            | "DBEDIT"
+            | "MEMOEDIT"
+            | "ALTD"
             | "TBROWSEDB"
             | "TBCOLUMNNE"
             | "RECNO"
@@ -81,6 +84,8 @@ impl Runtime<'_, '_, '_> {
                 self.evaluate_block(line, id, &args[1..], nesting)
             }
             "ACHOICE" => self.achoice(line, args, nesting),
+            "DBEDIT" => self.dbedit(line, args, nesting),
+            "MEMOEDIT" => self.memoedit(line, args),
             "TBROWSEDB" | "TBCOLUMNNE" => self.new_control(line, name, args),
             "STOD" | "DTOS" | "CTOD" | "DTOC" | "YEAR" | "MONTH" | "DAY" | "DOW" => {
                 date_function(line, name, args, self.dates)

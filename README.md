@@ -1,6 +1,6 @@
 # HeritageWare Clipper
 
-Independent source interpreter targeting CA-Clipper 5.2e on DOS. The B-P3 source profile runs small ASCII PRGs, supports an 80×25 CP437 text console, and reads and writes a bounded DBFNTX table profile. Stage 2E adds preprocessor rules, scalar pictures and date commands. The CA-Clipper 5.2e DOS target carries `implemented-unverified` evidence for these additions. [Testing](TESTING.md#stage-2e-checks)
+Independent source interpreter targeting CA-Clipper 5.2e on DOS. The source profile runs small ASCII PRGs, supports an 80×25 CP437 text console, and reads and writes a bounded DBFNTX table profile. Stage 3D adds multi-index work areas, relations, `DBEDIT()`, and `MEMOEDIT()`. The CA-Clipper 5.2e DOS target carries `implemented-unverified` evidence for these additions. [Testing](TESTING.md#stage-3d-checks)
 
 ## Run from a checkout
 
@@ -13,6 +13,19 @@ cargo test --locked
 ```
 
 The first example prints `Hello, Clipper!`. The second prints two callee lines and one caller line. The CLI writes to standard output. Syntax and runtime diagnostics identify source lines.
+
+## Standalone bundles
+
+```sh
+bundle_dir=$(mktemp -d)
+cargo run --locked -- build examples/hello.prg --output "$bundle_dir"
+cargo run --locked -- run-bundle "$bundle_dir"
+"$bundle_dir/launch"
+```
+
+`build` expands includes, macros, `#command` and `#translate` rules and checks the expanded program's syntax. It writes `program.prg`, a versioned manifest with the original source line numbers, and a native launcher named `launch` (`launch.exe` on Windows). Run the launcher directly on the same OS and architecture. The bundle directory can move as a unit, and the launcher uses that directory for relative data paths. The output path may be absent or an empty directory.
+
+Pass one `--asset <file>` for each DBF, DBT, or NTX to copy. Paths resolve from the invoking directory first and then from the main PRG's directory. Assets under the PRG directory keep their relative paths. Other assets are placed at the bundle root. Writes through the bundled program affect the copies. `run-bundle` and the launcher both accept `--tui` or `--headless-keys <keys.txt>` before the bundle directory where applicable. Bundling and the native launcher are Heritage Extensions.
 
 ## Interactive console
 
@@ -46,6 +59,38 @@ cargo run --locked -- run --headless-keys "$demo_dir/customer_browse.keys" "$dem
 
 The script selects Grace Hopper, saves Morgan Reyes, and exits. The final screen contains both the updated name and the close message.
 
+## Browse related records and edit a note
+
+```sh
+demo_dir=$(mktemp -d)
+cp examples/stage_3d.prg examples/stage_3d.keys examples/customers.dbf "$demo_dir/"
+cp examples/customers.dbf "$demo_dir/lookup.dbf"
+cargo run --locked -- run --tui "$demo_dir/stage_3d.prg"
+cargo run --locked -- run --headless-keys "$demo_dir/stage_3d.keys" "$demo_dir/stage_3d.prg"
+```
+
+The demo attaches indexes by name and city, selects the city order, and relates the selected city to the lookup table. Press Down and Enter to select Grace Hopper and display the related record. In the memo rectangle, press End, type ` reviewed`, and press Ctrl+W to apply the edit. Run again and press Esc from the memo to keep `Customer notes`.
+
+To package the same demo with both tables, add each DBF with `--asset`.
+
+```sh
+cargo run --locked -- build "$demo_dir/stage_3d.prg" --output "$demo_dir/bundle" \
+  --asset "$demo_dir/customers.dbf" --asset "$demo_dir/lookup.dbf"
+"$demo_dir/bundle/launch" --headless-keys "$demo_dir/stage_3d.keys"
+```
+
+## Source debugger
+
+```sh
+cargo run --locked -- debug --tui "$demo_dir/stage_3d.prg"
+{ printf 'G\n'; cat "$demo_dir/stage_3d.keys"; printf 'Q\n'; } > "$demo_dir/debug.keys"
+cargo run --locked -- debug --headless-keys "$demo_dir/debug.keys" "$demo_dir/stage_3d.prg"
+```
+
+The debugger opens in the terminal by default and pauses before the first statement. Press S or F8 to step into the next statement, and G or F5 to resume. Press B, type a one-based source line number, and press Enter to toggle a breakpoint. A headless key file also accepts `B 20` on one line. The stack lists active routines. Use Up and Down to select a frame and PgUp and PgDn to scroll its locals. Q or Esc quits from the inspector. Esc in the breakpoint prompt returns to the inspector.
+
+During debug execution, `ALTD()` pauses at its call site. In this demo, press G, complete the browse and save the memo, then inspect `CCUSTOMER` and `CMEMO` at the `ALTD()` stop. `heritage-clipper run --debug` is an alias for `heritage-clipper debug`. The debugger UI and CLI are Heritage Extensions.
+
 ## Console commands
 
 - Zero-based `@ row, col SAY value [COLOR spec]`, `@ row, col GET local [PICTURE mask]`, combined `SAY ... GET`, `CLS`, `CLEAR SCREEN`, `@ top, left TO bottom, right [DOUBLE]`, and `@ top, left, bottom, right BOX frame`. A custom frame takes up to eight clockwise CP437 border bytes starting at the top left and an optional ninth fill byte. `CHR()` can supply an OEM byte in ASCII source.
@@ -54,6 +99,8 @@ The script selects Grace Hopper, saves Morgan Reyes, and exits. The final screen
 - `INKEY()` polls, `INKEY(0)` waits, and a positive integer argument specifies a timeout in seconds. An empty scripted key queue returns 0. `?` and `??` write to the screen in console modes and scroll at the bottom.
 - `ACHOICE(top, left, bottom, right, items [, selectable] [, NIL] [, initialItem] [, windowRow])` displays a scrollable menu. Use Up, Down, Home, End, PgUp, and PgDn to move. Enter returns the one-based item position and Esc or exhausted scripted input returns `0`. Availability can be a logical value or an array of logical values.
 - `TBrowseDB(top, left, bottom, right)` displays the active table's visible rows. Add columns with `oBrowse:addColumn(TBColumnNew(heading, block))`. The column block runs for each visible row. Call `oBrowse:forceStable()` or `oBrowse:refreshAll()` to display headings, a separator, and the highlighted row. `up()`, `down()`, `goTop()`, and `goBottom()` move the record pointer. `hitTop` and `hitBottom` report attempts to move past an edge.
+- `DBEDIT(top, left, bottom, right [, aColumns])` browses visible records in the active order. By default it displays every field. Pass an array of case-insensitive field names to select and arrange columns. Use Up, Down, PgUp, PgDn, Home, and End to move the record pointer and Left and Right to scroll columns. Enter, Esc, or exhausted scripted input exits and leaves the last selected record active. The function returns `NIL`.
+- `MEMOEDIT(cString, top, left, bottom, right [, lEditMode])` edits multiline CP437 text. The rectangle scrolls with the caret. Use the arrow keys, Home, End, Backspace, Delete, and Enter. Ctrl+W returns the edited text. Esc or exhausted scripted input returns the original. Pass `.F.` for a read-only view. Enter uses the first line ending found in the input, or CRLF for single-line input.
 
 ## Source profile
 
@@ -110,15 +157,20 @@ Type `6175550199`, `b7`, `1234,50`, and `01032028`, using Tab to advance. Press 
 - `GO TOP`, `GO BOTTOM`, `GO n`, `SKIP [n]`, `RECNO()`, `RECCOUNT()`, `EOF()`, `BOF()`, `DELETED()`, `ALIAS([area])`, and `FOUND()` expose record and work-area state. `SET DELETED ON` hides deleted records from traversal and seeks. `GO n` addresses physical records.
 - `APPEND BLANK`, `REPLACE field WITH expression [, ...]`, `DELETE`, and `RECALL` persist immediately. Write operations stage and sync a replacement DBF in the same directory and atomically rename it over the table. A `table.dbf.lock` sidecar coordinates concurrent HeritageWare writers and prevents writes from a stale table view. Keep that sidecar with the table while programs are using it.
 - DBF versions 0x03 and 0x83 support character, fixed-point numeric (`N` and `F` descriptors), date, logical, and memo fields. The memo profile uses decimal pointers, 512-byte DBT blocks and a double `0x1A` terminator. Memo updates append blocks so either DBF image can still reach its memo values if a save is interrupted. Date fields persist as eight ASCII digits or eight spaces for an empty date.
-- `INDEX ON expression TO index[.ntx]` creates an ascending single-tag NTX with 1024-byte pages. `SET INDEX TO index[.ntx]` attaches it and bare `SET INDEX TO` restores physical order. Key expressions can use fields, literals, arithmetic, character concatenation, and a subset of deterministic string and date functions. `SEEK expression` accepts character prefixes and numeric or date keys. Record writes refresh the attached index. Attachment checks the saved keys against the current table and rebuilds a stale index.
+- `INDEX ON expression TO index[.ntx]` creates and selects an ascending single-tag NTX with 1024-byte pages. `SET INDEX TO index1, index2, ...` attaches indexes in the given order, makes the first controlling, and moves to its first visible record. Bare `SET INDEX TO` detaches all indexes. `SET ORDER TO n` changes the controlling order while retaining the physical record position. Order `0` means physical order and `1` through the number of attached indexes select an index. `SEEK expression` uses the controlling index and accepts character prefixes and numeric or date keys. Record writes refresh every attached index. Attachment checks the saved keys against the current table and rebuilds stale indexes. Index key expressions support fields, literals, arithmetic, character concatenation, and a subset of deterministic string and date functions.
+- `SET RELATION TO expression INTO alias` positions the child immediately and when the active parent moves. The child uses its controlling index to seek the expression result, or uses a whole numeric result as the physical record number in order `0`. A missing match or parent EOF sets the child to EOF. Relations can chain across work areas. Bare `SET RELATION TO` clears the selected area's relation. Closing a table clears relations to and from that work area.
 
 <a id="b-p2-boundaries"></a>
 
 ## Profile boundaries
 
-The profile covers 32 work areas and 16 MiB per DBF, DBT, or NTX file, with up to 100,000 DBF records. Character fields retain fixed-width OEM bytes and character index keys use byte order. NTX support is limited to a single ascending non-unique order per work area. DBT block reuse, legacy multi-user locking protocols, table creation and packing, and other RDDs are outside the profile.
+The profile covers 32 work areas and 16 MiB per DBF, DBT, or NTX file, with up to 100,000 DBF records. Character fields retain fixed-width OEM bytes and character index keys use byte order. Each area can attach up to 15 single-tag, ascending, non-unique indexes and set one outgoing relation. Circular and additive relations, DBT block reuse, legacy multi-user locking protocols, table creation and packing, and other RDDs are outside the profile.
 
-`ACHOICE()` user callbacks and macro-based menu availability, general object classes, GET `WHEN` and `VALID` callbacks and custom validation messages, explicit `@` references, `PARAMETERS`, command-line parameters, external calls, and `.OBJ`/`.EXE` linking and execution remain outside B-P3.
+`ACHOICE()` user callbacks and macro-based menu availability, general object classes, GET `WHEN` and `VALID` callbacks and custom validation messages, explicit `@` references, `PARAMETERS`, command-line parameters, external calls, and DOS `.OBJ`/`.EXE` linking and execution remain outside the profile.
+
+`DBEDIT()` uses field names and supports read-only browsing in rectangles at least three rows high. `MEMOEDIT()` supports up to 64 KiB of text and scrolls long lines horizontally. Additional positional arguments, user callbacks, and expression-based `DBEDIT()` columns are outside this release. Debugger inspection covers routine frames and scalar previews of local values. Breakpoints use physical line numbers shared across the main PRG and its includes. Watches, evaluation, local modification, and step-over are outside this release.
+
+Bundle format version 1 targets the platform of the executable that created it. It supports up to 256 explicitly listed assets, each at most 16 MiB. The bundled program has the same filesystem access as a program executed through `run`.
 
 Preprocessor rules occupy one physical line and match expressions in the supported source grammar. Function-like `#define`, semicolon continuations, restricted and wild match markers, and repeating match and result clauses remain outside the profile. Source string literals use single or double quotes. Each line allows up to 256 rule expansions, with additional bounds on rule size, matching work, and nesting.
 

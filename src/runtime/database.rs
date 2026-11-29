@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,6 +16,7 @@ use index::Index;
 use storage::{Table, with_extension};
 
 const MAX_AREAS: usize = 32;
+const MAX_INDEXES: usize = 15;
 
 pub(super) struct WorkAreas {
     directory: PathBuf,
@@ -22,6 +24,7 @@ pub(super) struct WorkAreas {
     pub(super) current: usize,
     hide_deleted: bool,
     preview: Option<(usize, Table)>,
+    evaluating_relation: bool,
 }
 
 struct Area {
@@ -30,7 +33,16 @@ struct Area {
     record: Option<usize>,
     bof: bool,
     found: bool,
-    index: Option<Index>,
+    indexes: Vec<Index>,
+    order: usize,
+    relation: Option<Relation>,
+}
+
+#[derive(Clone)]
+struct Relation {
+    child: usize,
+    key: Rc<Expression>,
+    locals: Rc<Locals>,
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +60,7 @@ impl WorkAreas {
             current: 0,
             hide_deleted: false,
             preview: None,
+            evaluating_relation: false,
         }
     }
 
@@ -87,11 +100,33 @@ impl WorkAreas {
             record: None,
             bof: true,
             found: false,
-            index: None,
+            indexes: Vec::new(),
+            order: 0,
+            relation: None,
         };
         opened.edge(false, self.hide_deleted);
+        self.close(area);
         self.areas[area] = Some(opened);
         self.current = area;
+        Ok(())
+    }
+
+    fn close(&mut self, id: usize) {
+        self.areas[id] = None;
+        for area in self.areas.iter_mut().flatten() {
+            if area.relation.as_ref().is_some_and(|link| link.child == id) {
+                area.relation = None;
+            }
+        }
+    }
+
+    pub(super) fn check_mutation(&self, line: usize) -> Result<(), Error> {
+        if self.evaluating_relation {
+            return Err(Error::new(
+                line,
+                "database mutation inside a relation expression",
+            ));
+        }
         Ok(())
     }
 
@@ -237,6 +272,7 @@ impl WorkAreas {
         name: &str,
         value: &Value,
     ) -> Result<(), Error> {
+        self.check_mutation(line)?;
         if self.preview.is_some() {
             return Err(Error::new(
                 line,
@@ -262,13 +298,7 @@ impl WorkAreas {
     }
 
     fn go(&mut self, line: usize, record: i64) -> Result<(), Error> {
-        let area = self.active_mut(line)?;
-        area.record = usize::try_from(record)
-            .ok()
-            .and_then(|record| record.checked_sub(1))
-            .filter(|index| *index < area.table.records.len());
-        area.bof = area.table.records.is_empty();
-        area.found = false;
+        self.active_mut(line)?.go(record);
         Ok(())
     }
 
@@ -283,7 +313,7 @@ impl WorkAreas {
         let position = area
             .record
             .and_then(|record| {
-                if area.index.is_some() {
+                if area.controlling().is_some() {
                     area.order().position(|row| row == record)
                 } else {
                     Some(record)
@@ -312,51 +342,101 @@ impl WorkAreas {
         Ok(())
     }
 
-    fn attach(
+    fn set_indexes(&mut self, line: usize, names: &[String]) -> Result<(), Error> {
+        if names.len() > MAX_INDEXES {
+            return Err(Error::new(line, "open NTX index limit exceeded"));
+        }
+        let area = self.active(line)?;
+        let mut paths = HashSet::new();
+        let mut indexes = Vec::with_capacity(names.len());
+        let mut stale = Vec::new();
+        for name in names {
+            let path = self.path(line, name, "ntx")?;
+            let path = fs::canonicalize(&path)
+                .map_err(|error| Error::new(line, format!("{}: {error}", path.display())))?;
+            if !paths.insert(path.clone()) {
+                return Err(Error::new(line, "duplicate NTX index"));
+            }
+            let (index, write) = Index::open(line, &area.table, &area.alias, path)?;
+            if write {
+                stale.push(indexes.len());
+            }
+            indexes.push(index);
+        }
+        if !stale.is_empty() {
+            let _lock = area.table.lock_unchanged(line)?;
+            let replacements = stale
+                .into_iter()
+                .map(|slot| indexes[slot].stage(line))
+                .collect::<Result<Vec<_>, _>>()?;
+            for replacement in replacements {
+                replacement.commit(line)?;
+            }
+        }
+        self.install_indexes(line, indexes)
+    }
+
+    fn create_index(&mut self, line: usize, name: &str, expression: &str) -> Result<(), Error> {
+        let path = self.path(line, name, "ntx")?;
+        let area = self.active(line)?;
+        let index = Index::build(line, &area.table, &area.alias, expression, path)?;
+        let _lock = area.table.lock_unchanged(line)?;
+        index.stage(line)?.commit(line)?;
+        self.install_indexes(line, vec![index])
+    }
+
+    fn install_indexes(&mut self, line: usize, indexes: Vec<Index>) -> Result<(), Error> {
+        let hide_deleted = self.hide_deleted;
+        let area = self.active_mut(line)?;
+        area.indexes = indexes;
+        area.order = usize::from(!area.indexes.is_empty());
+        if area.order != 0 {
+            area.edge(false, hide_deleted);
+        }
+        Ok(())
+    }
+
+    fn set_order(&mut self, line: usize, order: i64) -> Result<(), Error> {
+        let area = self.active_mut(line)?;
+        area.order = usize::try_from(order)
+            .ok()
+            .filter(|order| *order <= area.indexes.len())
+            .ok_or_else(|| Error::new(line, "NTX order number out of range"))?;
+        Ok(())
+    }
+
+    fn set_relation(
         &mut self,
         line: usize,
-        name: Option<&str>,
-        expression: Option<&str>,
+        relation: Option<&(Expression, String)>,
+        locals: &Locals,
     ) -> Result<(), Error> {
-        let Some(name) = name else {
-            self.active_mut(line)?.index = None;
+        let Some((key, alias)) = relation else {
+            self.active_mut(line)?.relation = None;
             return Ok(());
         };
-        let path = self.path(line, name, "ntx")?;
-        let area = self.active_mut(line)?;
-        let (index, write) = if let Some(expression) = expression {
-            (
-                Index::build(line, &area.table, &area.alias, expression, path)?,
-                true,
-            )
-        } else {
-            Index::open(line, &area.table, &area.alias, path)?
-        };
-        if write {
-            let _lock = area.table.lock_unchanged(line)?;
-            index.stage(line)?.commit(line)?;
+        let child = self.alias_index(line, alias)?;
+        let mut next = Some(child);
+        while let Some(id) = next {
+            if id == self.current {
+                return Err(Error::new(line, "cyclic work area relation"));
+            }
+            next = self.areas[id]
+                .as_ref()
+                .and_then(|area| area.relation.as_ref())
+                .map(|relation| relation.child);
         }
-        area.index = Some(index);
-        area.found = false;
-        let hide_deleted = self.hide_deleted;
-        self.active_mut(line)?.edge(false, hide_deleted);
+        self.active_mut(line)?.relation = Some(Relation {
+            child,
+            key: Rc::new(key.clone()),
+            locals: Rc::new(locals.clone()),
+        });
         Ok(())
     }
 
     fn seek(&mut self, line: usize, key: &Value) -> Result<(), Error> {
         let hide_deleted = self.hide_deleted;
-        let area = self.active_mut(line)?;
-        let index = area
-            .index
-            .as_ref()
-            .ok_or_else(|| Error::new(line, "SEEK requires an active NTX index"))?;
-        area.record = index
-            .seek(line, key)?
-            .find(|record| !hide_deleted || !area.deleted(*record));
-        let empty = area.visible(hide_deleted).next().is_none();
-        area.bof = empty;
-        area.found = area.record.is_some();
-        Ok(())
+        self.active_mut(line)?.seek(line, key, hide_deleted)
     }
 
     pub fn position(&self, line: usize) -> Result<Position, Error> {
@@ -389,6 +469,22 @@ impl WorkAreas {
     pub fn browse_record(&mut self, line: usize, record: usize) -> Result<(), Error> {
         self.go(line, record as i64 + 1)
     }
+
+    pub(super) fn browse_columns(&self, line: usize) -> Result<Vec<(String, usize)>, Error> {
+        Ok(self.active(line)?.table.browse_columns())
+    }
+
+    pub(super) fn browse_field(
+        &self,
+        line: usize,
+        record: usize,
+        name: &str,
+    ) -> Result<Value, Error> {
+        let table = &self.active(line)?.table;
+        Ok(table
+            .field(line, &table.records[record], name)?
+            .unwrap_or(Value::Nil))
+    }
 }
 
 impl Area {
@@ -396,10 +492,13 @@ impl Area {
         self.table.records[record][0] == b'*'
     }
 
+    fn controlling(&self) -> Option<&Index> {
+        self.order.checked_sub(1).map(|slot| &self.indexes[slot])
+    }
+
     fn order(&self) -> impl DoubleEndedIterator<Item = usize> + ExactSizeIterator + '_ {
         (0..self.table.records.len()).map(|record| {
-            self.index
-                .as_ref()
+            self.controlling()
                 .map_or(record, |index| index.entries[record].record)
         })
     }
@@ -419,31 +518,91 @@ impl Area {
         self.found = false;
     }
 
+    fn go(&mut self, record: i64) {
+        self.record = usize::try_from(record)
+            .ok()
+            .and_then(|record| record.checked_sub(1))
+            .filter(|index| *index < self.table.records.len());
+        self.bof = self.table.records.is_empty();
+        self.found = false;
+    }
+
+    fn seek(&mut self, line: usize, key: &Value, hide_deleted: bool) -> Result<(), Error> {
+        let index = self
+            .controlling()
+            .ok_or_else(|| Error::new(line, "SEEK requires an active NTX index"))?;
+        let record = index
+            .seek(line, key)?
+            .find(|record| !hide_deleted || !self.deleted(*record));
+        let empty = self.visible(hide_deleted).next().is_none();
+        self.record = record;
+        self.bof = empty;
+        self.found = record.is_some();
+        Ok(())
+    }
+
     fn save(&mut self, line: usize, updated: Table) -> Result<(), Error> {
         let _lock = self.table.lock_unchanged(line)?;
-        let index = self
-            .index
-            .as_ref()
+        let indexes = self
+            .indexes
+            .iter()
             .map(|index| index.refresh(line, &updated, &self.alias))
-            .transpose()?;
-        let staged_index = index.as_ref().map(|index| index.stage(line)).transpose()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let staged_indexes = indexes
+            .iter()
+            .map(|index| index.stage(line))
+            .collect::<Result<Vec<_>, _>>()?;
         let (dbf, memo) = updated.stage(line, &self.table)?;
         // Older DBF images still reference valid memo blocks. A stale index is
         // detectable and rebuilt against the committed table when attached.
         if let Some(memo) = memo {
             memo.commit(line)?;
         }
-        if let Some(index) = staged_index {
+        for index in staged_indexes {
             index.commit(line)?;
         }
         dbf.commit(line)?;
         self.table = updated;
-        self.index = index;
+        self.indexes = indexes;
         Ok(())
     }
 }
 
 impl Runtime<'_, '_, '_> {
+    pub(super) fn sync_relations(&mut self, line: usize, nesting: usize) -> Result<(), Error> {
+        let selected = self.areas.current;
+        let mut parent = selected;
+        while let Some((at_eof, relation)) = self.areas.areas[parent]
+            .as_ref()
+            .and_then(|area| Some((area.record.is_none(), area.relation.clone()?)))
+        {
+            let key = if at_eof {
+                Value::Nil
+            } else {
+                self.areas.current = parent;
+                self.areas.evaluating_relation = true;
+                let result = self.evaluate(line, &relation.key, &relation.locals, nesting);
+                self.areas.evaluating_relation = false;
+                self.areas.current = selected;
+                result?
+            };
+            let child = self.areas.areas[relation.child]
+                .as_mut()
+                .expect("closing an area removes its incoming relations");
+            if !matches!(key, Value::Nil) && child.controlling().is_some() {
+                // A key outside the controlling index's type or width cannot match.
+                if child.seek(line, &key, self.areas.hide_deleted).is_err() {
+                    child.go(0);
+                }
+            } else {
+                let record = key.numeric().and_then(|key| key.integer()).unwrap_or(0);
+                child.go(record);
+            }
+            parent = relation.child;
+        }
+        Ok(())
+    }
+
     pub(super) fn database(
         &mut self,
         line: usize,
@@ -451,6 +610,7 @@ impl Runtime<'_, '_, '_> {
         locals: &Locals,
         nesting: usize,
     ) -> Result<(), Error> {
+        self.areas.check_mutation(line)?;
         if self.areas.preview.is_some() {
             return Err(Error::new(
                 line,
@@ -458,7 +618,7 @@ impl Runtime<'_, '_, '_> {
             ));
         }
         match command {
-            DatabaseCommand::Use(None) => self.areas.areas[self.areas.current] = None,
+            DatabaseCommand::Use(None) => self.areas.close(self.areas.current),
             DatabaseCommand::Use(Some((path, alias, new))) => {
                 self.areas.open(line, path, alias.as_deref(), *new)?
             }
@@ -475,22 +635,27 @@ impl Runtime<'_, '_, '_> {
                 self.areas.select(line, &value)?;
             }
             DatabaseCommand::SetDeleted(hide) => self.areas.hide_deleted = *hide,
-            DatabaseCommand::Navigate(Navigation::Top) => self.areas.top(line, false)?,
-            DatabaseCommand::Navigate(Navigation::Bottom) => self.areas.top(line, true)?,
-            DatabaseCommand::Navigate(Navigation::Go(record)) => {
-                let record = self.evaluate(line, record, locals, nesting)?;
-                self.areas.go(line, number(line, &record)?)?;
-            }
-            DatabaseCommand::Navigate(Navigation::Skip(delta)) => {
-                let delta = delta
-                    .as_ref()
-                    .map(|value| {
-                        self.evaluate(line, value, locals, nesting)
-                            .and_then(|value| number(line, &value))
-                    })
-                    .transpose()?
-                    .unwrap_or(1);
-                self.areas.skip(line, delta)?;
+            DatabaseCommand::Navigate(navigation) => {
+                match navigation {
+                    Navigation::Top => self.areas.top(line, false)?,
+                    Navigation::Bottom => self.areas.top(line, true)?,
+                    Navigation::Go(record) => {
+                        let record = self.evaluate(line, record, locals, nesting)?;
+                        self.areas.go(line, number(line, &record)?)?;
+                    }
+                    Navigation::Skip(delta) => {
+                        let delta = delta
+                            .as_ref()
+                            .map(|value| {
+                                self.evaluate(line, value, locals, nesting)
+                                    .and_then(|value| number(line, &value))
+                            })
+                            .transpose()?
+                            .unwrap_or(1);
+                        self.areas.skip(line, delta)?;
+                    }
+                }
+                self.sync_relations(line, nesting)?;
             }
             DatabaseCommand::Append => {
                 let area = self.areas.active_mut(line)?;
@@ -500,6 +665,7 @@ impl Runtime<'_, '_, '_> {
                 area.record = Some(record);
                 area.bof = false;
                 area.found = false;
+                self.sync_relations(line, nesting)?;
             }
             DatabaseCommand::Replace(fields) => {
                 self.replace_fields(line, fields, locals, nesting)?
@@ -515,12 +681,25 @@ impl Runtime<'_, '_, '_> {
                 }
             }
             DatabaseCommand::Index(expression, path) => {
-                self.areas.attach(line, Some(path), Some(expression))?
+                self.areas.create_index(line, path, expression)?;
+                self.sync_relations(line, nesting)?;
             }
-            DatabaseCommand::SetIndex(path) => self.areas.attach(line, path.as_deref(), None)?,
+            DatabaseCommand::SetIndex(paths) => {
+                self.areas.set_indexes(line, paths)?;
+                self.sync_relations(line, nesting)?;
+            }
+            DatabaseCommand::SetOrder(order) => {
+                let order = self.evaluate(line, order, locals, nesting)?;
+                self.areas.set_order(line, number(line, &order)?)?;
+            }
+            DatabaseCommand::SetRelation(relation) => {
+                self.areas.set_relation(line, relation.as_ref(), locals)?;
+                self.sync_relations(line, nesting)?;
+            }
             DatabaseCommand::Seek(expression) => {
                 let key = self.evaluate(line, expression, locals, nesting)?;
                 self.areas.seek(line, &key)?;
+                self.sync_relations(line, nesting)?;
             }
         }
         Ok(())

@@ -11,7 +11,9 @@ pub(crate) enum DatabaseCommand {
     Replace(Vec<(FieldTarget, Expression)>),
     MarkDeleted(bool),
     Index(String, String),
-    SetIndex(Option<String>),
+    SetIndex(Vec<String>),
+    SetOrder(Expression),
+    SetRelation(Option<(Expression, String)>),
     Seek(Expression),
 }
 
@@ -114,11 +116,28 @@ impl Cursor<'_> {
             })
         } else if leading(tokens, "SET") && self.take_word("INDEX") {
             self.require_word("TO")?;
-            SetIndex(
-                (self.position < tokens.len())
-                    .then(|| self.filename(&[]))
-                    .transpose()?,
-            )
+            let mut paths = Vec::new();
+            if self.position < tokens.len() {
+                loop {
+                    paths.push(self.filename(&[])?);
+                    if !self.take(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            SetIndex(paths)
+        } else if leading(tokens, "SET") && self.take_word("ORDER") {
+            self.require_word("TO")?;
+            SetOrder(self.expression(0, 0)?)
+        } else if leading(tokens, "SET") && self.take_word("RELATION") {
+            self.require_word("TO")?;
+            if self.position == tokens.len() {
+                SetRelation(None)
+            } else {
+                let expression = self.expression(0, 0)?;
+                self.require_word("INTO")?;
+                SetRelation(Some((expression, self.name()?)))
+            }
         } else if leading(tokens, "SEEK") {
             Seek(self.expression(0, 0)?)
         } else {

@@ -7,6 +7,8 @@ use super::language::{arity, array_id, block_id};
 use super::{Runtime, Value, display, number, step, text};
 use crate::Error;
 
+mod memo;
+
 pub(super) struct Browse {
     rectangle: Rectangle,
     columns: Vec<usize>,
@@ -210,6 +212,7 @@ impl Runtime<'_, '_, '_> {
                 })
             }
             "UP" | "DOWN" | "GOTOP" | "GOBOTTOM" => {
+                self.areas.check_mutation(line)?;
                 let rows = self.areas.visible(line)?;
                 let current = self
                     .areas
@@ -231,6 +234,7 @@ impl Runtime<'_, '_, '_> {
                         }
                     }
                 }
+                self.sync_relations(line, nesting)?;
                 Ok(object.clone())
             }
             _ => Err(Error::new(line, format!("unknown TBrowse method {name}"))),
@@ -238,6 +242,7 @@ impl Runtime<'_, '_, '_> {
     }
 
     fn render_browse(&mut self, line: usize, id: usize, nesting: usize) -> Result<(), Error> {
+        self.areas.check_mutation(line)?;
         self.output.console(line)?;
         let area = self.areas.current;
         let position = self.areas.position(line)?;
@@ -311,6 +316,128 @@ impl Runtime<'_, '_, '_> {
             rectangle.start.col,
         );
         console.present(line)
+    }
+
+    pub(super) fn dbedit(
+        &mut self,
+        line: usize,
+        args: &[Value],
+        nesting: usize,
+    ) -> Result<Value, Error> {
+        arity(line, args, 4, 5)?;
+        let rectangle = control_rectangle(line, args, 3)?;
+        self.output.console(line)?;
+        self.areas.check_mutation(line)?;
+        let fields = self.areas.browse_columns(line)?;
+        let columns = match args.get(4) {
+            None | Some(Value::Nil) => fields,
+            Some(value) => {
+                let id = array_id(line, value)?;
+                let names = &self.arrays[id];
+                if names.is_empty() || names.len() > COLS {
+                    return Err(Error::new(line, "DBEDIT requires 1 to 80 selected columns"));
+                }
+                names
+                    .iter()
+                    .map(|name| {
+                        let name = text(line, name)?.trim_ascii();
+                        fields
+                            .iter()
+                            .find(|(field, _)| field.as_bytes().eq_ignore_ascii_case(name))
+                            .cloned()
+                            .ok_or_else(|| {
+                                Error::new(
+                                    line,
+                                    format!(
+                                        "unknown DBEDIT field {}",
+                                        String::from_utf8_lossy(name)
+                                    ),
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        let height = rectangle.height() - 2;
+        let width = rectangle.width();
+        let rows = self.areas.visible(line)?;
+        let current = self.areas.current_record(line)?;
+        let mut selection = current
+            .and_then(|record| rows.iter().position(|row| *row == record))
+            .unwrap_or(0);
+        let mut first = selection.min(rows.len().saturating_sub(height));
+        let mut left = 0;
+        loop {
+            if let Some(&record) = rows.get(selection)
+                && self.areas.current_record(line)? != Some(record)
+            {
+                self.areas.browse_record(line, record)?;
+                self.sync_relations(line, nesting)?;
+            }
+            first = visible_start(first, selection, height).min(rows.len().saturating_sub(height));
+            let mut used = 0;
+            let mut widths = Vec::new();
+            for (heading, length) in &columns[left..] {
+                let length = (*length).max(heading.len()).min(width - used);
+                widths.push(length);
+                used += length + 2;
+                if used >= width {
+                    break;
+                }
+            }
+            let visible = &columns[left..left + widths.len()];
+            let console = self.output.console(line)?;
+            let header = column_line(
+                visible.iter().map(|(name, _)| name.as_bytes()),
+                &widths,
+                width,
+            );
+            console.control_row(&rectangle, 0, &header, false);
+            console.control_row(&rectangle, 1, &[0xc4; COLS][..width], false);
+            for row in 0..height {
+                let data = if let Some(&record) = rows.get(first + row) {
+                    let values = visible
+                        .iter()
+                        .map(|(name, _)| self.areas.browse_field(line, record, name))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let cells = values
+                        .iter()
+                        .map(|value| display(value, self.dates))
+                        .collect::<Vec<_>>();
+                    column_line(cells.iter().map(|cell| cell.as_ref()), &widths, width)
+                } else {
+                    Vec::new()
+                };
+                console.control_row(
+                    &rectangle,
+                    row + 2,
+                    &data,
+                    !rows.is_empty() && first + row == selection,
+                );
+            }
+            console.buffer.set_cursor(
+                rectangle.start.row + 2 + selection - first,
+                rectangle.start.col,
+            );
+            let Some(key) = console.key(line, None)? else {
+                break;
+            };
+            step(line, &mut self.remaining_steps)?;
+            let last = rows.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Enter | KeyCode::Esc => break,
+                KeyCode::Up => selection = selection.saturating_sub(1),
+                KeyCode::Down => selection = (selection + 1).min(last),
+                KeyCode::PageUp => selection = selection.saturating_sub(height),
+                KeyCode::PageDown => selection = (selection + height).min(last),
+                KeyCode::Home => selection = 0,
+                KeyCode::End => selection = last,
+                KeyCode::Left => left = left.saturating_sub(1),
+                KeyCode::Right => left = (left + 1).min(columns.len().saturating_sub(1)),
+                _ => {}
+            }
+        }
+        Ok(Value::Nil)
     }
 }
 

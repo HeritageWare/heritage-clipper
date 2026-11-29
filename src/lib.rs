@@ -8,6 +8,7 @@ use std::path::Path;
 
 use heritage_dos_console::{ConsoleBackend, ScreenBuffer};
 
+pub mod bundle;
 mod dialect;
 mod runtime;
 
@@ -63,5 +64,16 @@ pub fn run_console_in(
 ) -> Result<ScreenBuffer, Error> {
     let expanded = dialect::preprocessor::expand(source, directory)?;
     let program = dialect::parse(&expanded)?;
-    runtime::run_console(&program, directory, backend)
+    runtime::run_console(&program, directory, backend, false)
+}
+
+/// Execute a console program with an interactive source-level debugger.
+pub fn debug_console_in(
+    source: &str,
+    directory: &Path,
+    backend: &mut impl ConsoleBackend,
+) -> Result<ScreenBuffer, Error> {
+    let expanded = dialect::preprocessor::expand(source, directory)?;
+    let program = dialect::parse(&expanded)?;
+    runtime::run_console(&program, directory, backend, true)
 }

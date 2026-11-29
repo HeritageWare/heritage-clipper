@@ -159,6 +159,13 @@ impl Table {
         vec![b' '; self.width]
     }
 
+    pub fn browse_columns(&self) -> Vec<(String, usize)> {
+        self.fields
+            .iter()
+            .map(|field| (field.name.clone(), field.length))
+            .collect()
+    }
+
     pub fn append(&mut self, line: usize) -> Result<usize, Error> {
         if self.records.len() >= MAX_RECORDS
             || self.header.len() + (self.records.len() + 1) * self.width + 1 > MAX_FILE
@@ -322,7 +329,7 @@ impl Table {
         bytes
     }
 
-    pub fn lock_unchanged(&self, line: usize) -> Result<File, Error> {
+    pub fn lock_unchanged(&self, line: usize) -> Result<TableLock, Error> {
         // The lock stays on a stable inode while the table is atomically replaced.
         let lock = self.path.with_extension("dbf.lock");
         let file = OpenOptions::new()
@@ -338,6 +345,7 @@ impl Table {
                 format!("could not lock {}: {error}", self.path.display()),
             )
         })?;
+        let guard = TableLock(file);
         if read(line, &self.path)? != self.image()
             || self
                 .memo
@@ -355,7 +363,7 @@ impl Table {
                 "table changed on disk; reopen it before writing",
             ));
         }
-        Ok(file)
+        Ok(guard)
     }
 
     pub fn stage(&self, line: usize, previous: &Self) -> Result<(Staged, Option<Staged>), Error> {
@@ -364,6 +372,15 @@ impl Table {
             .then(|| Staged::new(line, &self.memo_path, self.memo.as_deref().unwrap()))
             .transpose()?;
         Ok((dbf, memo))
+    }
+}
+
+pub(super) struct TableLock(File);
+
+impl Drop for TableLock {
+    fn drop(&mut self) {
+        // A subprocess can briefly inherit the descriptor before exec.
+        let _ = self.0.unlock();
     }
 }
 
@@ -415,6 +432,17 @@ impl Staged {
     pub fn new(line: usize, destination: &Path, bytes: &[u8]) -> Result<Self, Error> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        let permissions = match fs::metadata(destination) {
+            Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
+            Ok(_) => {
+                return Err(Error::new(
+                    line,
+                    format!("{}: expected a regular data file", destination.display()),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io_error(line, destination, error)),
+        };
         loop {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
             let temporary = parent.join(format!(
@@ -431,8 +459,8 @@ impl Staged {
                         temporary,
                         destination: destination.to_owned(),
                     };
-                    if let Ok(metadata) = fs::metadata(destination) {
-                        file.set_permissions(metadata.permissions())
+                    if let Some(permissions) = permissions {
+                        file.set_permissions(permissions)
                             .map_err(|error| io_error(line, destination, error))?;
                     }
                     file.write_all(bytes)
