@@ -32,6 +32,28 @@ enum Range {
 }
 
 impl Runtime<'_, '_, '_> {
+    pub(super) fn filtered_seek(
+        &mut self,
+        line: usize,
+        key: &Value,
+        nesting: usize,
+    ) -> Result<(), Error> {
+        let hide_deleted = self.areas.hide_deleted;
+        let soft = self.areas.soft_seek;
+        let area = self.areas.active_mut(line)?;
+        let Some(filter) = area.filter.clone() else {
+            return area.seek(line, key, hide_deleted, soft);
+        };
+        let candidates: Vec<_> = area.seek_candidates(line, key, soft)?.collect();
+        let bof = area.visible(hide_deleted).next().is_none();
+        for (record, matched) in candidates {
+            if self.record_passes(line, record, &filter, nesting)? {
+                return self.scanned_position(line, Some(record), false, matched);
+            }
+        }
+        self.scanned_position(line, None, bof, false)
+    }
+
     pub(super) fn filtered_edge(
         &mut self,
         line: usize,

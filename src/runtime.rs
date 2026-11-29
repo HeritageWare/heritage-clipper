@@ -85,6 +85,7 @@ fn execute(
         columns: Vec::new(),
         areas: WorkAreas::new(directory),
         dates: DateSettings::default(),
+        exact: false,
         debugger: debug.then(|| Debugger::new(&program.entry)),
     };
     let result = match &program.entry {
@@ -139,6 +140,7 @@ struct Runtime<'program, 'output, 'backend> {
     columns: Vec<Column>,
     areas: WorkAreas,
     dates: DateSettings,
+    exact: bool,
     debugger: Option<Debugger>,
 }
 
@@ -309,6 +311,7 @@ impl Runtime<'_, '_, '_> {
                 Command::Database(command) => self.database(line, command, locals, nesting)?,
                 Command::DateFormat(format) => self.dates.format = *format,
                 Command::Century(enabled) => self.dates.century = *enabled,
+                Command::Exact(enabled) => self.exact = *enabled,
                 Command::For {
                     name,
                     start,
@@ -414,10 +417,54 @@ impl Runtime<'_, '_, '_> {
         &mut self,
         line: usize,
         command: &ScreenCommand,
-        locals: &Locals,
+        locals: &mut Locals,
         nesting: usize,
     ) -> Result<(), Error> {
         match command {
+            ScreenCommand::Prompt {
+                row,
+                col,
+                text: prompt,
+                message,
+            } => {
+                let position = Position::new(
+                    line,
+                    &self.evaluate(line, row, locals, nesting)?,
+                    &self.evaluate(line, col, locals, nesting)?,
+                )?;
+                let prompt = self.evaluate(line, prompt, locals, nesting)?;
+                let message = self.optional_text(line, message.as_ref(), locals, nesting)?;
+                self.output.console(line)?.add_prompt(
+                    line,
+                    position,
+                    text(line, &prompt)?,
+                    message.as_deref(),
+                )?;
+            }
+            ScreenCommand::Menu(name) => {
+                let initial = locals
+                    .get(name)
+                    .and_then(|slot| slot.borrow().numeric())
+                    .and_then(|value| value.truncate().integer())
+                    .unwrap_or(1);
+                let selection =
+                    self.output
+                        .console(line)?
+                        .menu(line, initial, &mut self.remaining_steps)?;
+                let slot = locals
+                    .entry(name.clone())
+                    .or_insert_with(|| Rc::new(RefCell::new(Value::Nil)));
+                *slot.borrow_mut() = Value::Integer(selection);
+            }
+            ScreenCommand::Message(row, center) => {
+                let row = row
+                    .as_ref()
+                    .map(|row| self.evaluate(line, row, locals, nesting))
+                    .transpose()?
+                    .map_or(Ok(0), |row| number(line, &row))?;
+                self.output.console(line)?.set_message(line, row, *center)?;
+            }
+            ScreenCommand::Wrap(wrap) => self.output.console(line)?.set_wrap(*wrap),
             ScreenCommand::Clear => self.output.console(line)?.clear(),
             ScreenCommand::Read => {
                 self.output
@@ -648,13 +695,19 @@ impl Runtime<'_, '_, '_> {
                         .checked_sub(left.len() + right.len())
                         .ok_or_else(|| Error::new(line, "concatenation limit exceeded"))?;
                 }
-                binary(line, *operator, &left, &right)
+                binary(line, *operator, &left, &right, self.exact)
             }
         }
     }
 }
 
-fn binary(line: usize, operator: Binary, left: &Value, right: &Value) -> Result<Value, Error> {
+fn binary(
+    line: usize,
+    operator: Binary,
+    left: &Value,
+    right: &Value,
+    exact: bool,
+) -> Result<Value, Error> {
     match (operator, left, right) {
         (
             Binary::Add,
@@ -676,15 +729,13 @@ fn binary(line: usize, operator: Binary, left: &Value, right: &Value) -> Result<
                     != matches!(operator, Binary::NotEqual),
             ))
         }
-        (
-            Binary::Equal | Binary::NotEqual,
-            Value::Text(a) | Value::Memo(a),
-            Value::Text(b) | Value::Memo(b),
-        ) => Ok(Value::Logical(
-            a.starts_with(b) != matches!(operator, Binary::NotEqual),
-        )),
         (operator, Value::Text(a) | Value::Memo(a), Value::Text(b) | Value::Memo(b)) => {
-            compare(line, operator, a.cmp(b))
+            let ordering = if matches!(operator, Binary::ExactEqual) {
+                a.cmp(b)
+            } else {
+                compare_text(a, b, exact)
+            };
+            compare(line, operator, ordering)
         }
         (
             Binary::Equal | Binary::ExactEqual | Binary::NotEqual,
@@ -699,6 +750,21 @@ fn binary(line: usize, operator: Binary, left: &Value, right: &Value) -> Result<
             .map(Value::Date)
             .ok_or_else(|| Error::new(line, "date is outside the supported range")),
         _ => numeric_binary(line, operator, left, right),
+    }
+}
+
+fn compare_text(left: &[u8], right: &[u8], exact: bool) -> std::cmp::Ordering {
+    let shared = left.len().min(right.len());
+    if exact {
+        let without_padding = |bytes: &[u8]| {
+            bytes[shared..]
+                .iter()
+                .rposition(|&byte| byte != b' ')
+                .map_or(shared, |index| shared + index + 1)
+        };
+        left[..without_padding(left)].cmp(&right[..without_padding(right)])
+    } else {
+        left[..shared].cmp(right)
     }
 }
 

@@ -28,6 +28,7 @@ pub(super) fn extension(name: &str) -> bool {
             | "ASIZE"
             | "EVAL"
             | "ACHOICE"
+            | "ALERT"
             | "DBEDIT"
             | "MEMOEDIT"
             | "ALTD"
@@ -51,6 +52,12 @@ pub(super) fn extension(name: &str) -> bool {
             | "DATE"
             | "EMPTY"
             | "DBEVAL"
+            | "DBCREATE"
+            | "DBSTRUCT"
+            | "FCOUNT"
+            | "FIELDNAME"
+            | "FIELDGET"
+            | "FIELDPUT"
     ) || stdlib::arity_range(name).is_some()
 }
 
@@ -86,9 +93,49 @@ impl Runtime<'_, '_, '_> {
                 self.evaluate_block(line, id, &args[1..], nesting)
             }
             "ACHOICE" => self.achoice(line, args, nesting),
+            "ALERT" => {
+                arity(line, args, 1, 3)?;
+                let message = text(line, &args[0])?;
+                let mut options = Vec::new();
+                if let Some(value) = args.get(1).filter(|arg| !matches!(arg, Value::Nil)) {
+                    let id = array_id(line, value)?;
+                    options.extend(
+                        self.arrays[id]
+                            .iter()
+                            .filter_map(|item| match item {
+                                Value::Text(bytes) | Value::Memo(bytes)
+                                    if !bytes.trim_ascii().is_empty() =>
+                                {
+                                    Some(bytes.as_ref())
+                                }
+                                _ => None,
+                            })
+                            .take(super::console::MAX_ALERT_OPTIONS),
+                    );
+                }
+                if options.is_empty() {
+                    options.push(b"Ok");
+                }
+                let color = args
+                    .get(2)
+                    .filter(|arg| !matches!(arg, Value::Nil))
+                    .map(|value| text(line, value))
+                    .transpose()?;
+                let choice = self.output.console(line)?.alert(
+                    line,
+                    message,
+                    &options,
+                    color,
+                    &mut self.remaining_steps,
+                )?;
+                Ok(Value::Integer(choice))
+            }
             "DBEDIT" => self.dbedit(line, args, nesting),
             "MEMOEDIT" => self.memoedit(line, args),
             "DBEVAL" => self.dbeval(line, args, nesting),
+            "DBCREATE" | "DBSTRUCT" | "FCOUNT" | "FIELDNAME" | "FIELDGET" | "FIELDPUT" => {
+                self.schema_function(line, name, args)
+            }
             "TBROWSEDB" | "TBCOLUMNNE" => self.new_control(line, name, args),
             "STOD" | "DTOS" | "CTOD" | "DTOC" | "YEAR" | "MONTH" | "DAY" | "DOW" => {
                 date_function(line, name, args, self.dates)

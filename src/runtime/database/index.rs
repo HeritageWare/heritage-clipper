@@ -265,20 +265,22 @@ impl Index {
         &self,
         line: usize,
         value: &Value,
-    ) -> Result<impl Iterator<Item = usize> + '_, Error> {
+        soft: bool,
+    ) -> Result<impl Iterator<Item = (usize, bool)> + '_, Error> {
         let key = self.spec.encode(line, value, true)?;
         let prefix = self.spec.kind == KeyKind::Text;
         let first = self.entries.partition_point(|entry| entry.key < key);
         Ok(self.entries[first..]
             .iter()
-            .take_while(move |entry| {
-                if prefix {
+            .map(move |entry| {
+                let matched = if prefix {
                     entry.key.starts_with(&key)
                 } else {
                     entry.key == key
-                }
+                };
+                (entry.record, matched)
             })
-            .map(|entry| entry.record))
+            .take_while(move |(_, matched)| soft || *matched))
     }
 
     pub fn stage(&self, line: usize) -> Result<Staged, Error> {
@@ -354,7 +356,7 @@ fn key_value(
         Expression::Binary(operator, left, right) => {
             let left = key_value(line, left, table, alias, record)?;
             let right = key_value(line, right, table, alias, record)?;
-            binary(line, *operator, &left, &right)
+            binary(line, *operator, &left, &right, false)
         }
         Expression::Call(name, args)
             if matches!(

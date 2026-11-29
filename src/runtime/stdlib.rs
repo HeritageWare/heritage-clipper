@@ -200,7 +200,7 @@ impl Runtime<'_, '_, '_> {
                             (
                                 Value::Text(value) | Value::Memo(value),
                                 Value::Text(needle) | Value::Memo(needle),
-                            ) => value.starts_with(needle.as_ref()),
+                            ) => super::compare_text(value, needle, self.exact).is_eq(),
                             _ => {
                                 item == args[1]
                                     || item

@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -17,29 +16,10 @@ impl Runtime<'_, '_, '_> {
         nesting: usize,
     ) -> Result<(), Error> {
         let dbf = matches!(format, TransferFormat::Dbf);
-        let check_destination = |path: &Path| {
-            let canonical = fs::canonicalize(path).ok();
-            for area in self.areas.areas.iter().flatten() {
-                let memo = with_extension(&area.table.path, "dbt");
-                let lock = area.table.path.with_extension("dbf.lock");
-                let paths = [&area.table.path, &memo, &lock]
-                    .into_iter()
-                    .chain(area.indexes.iter().map(|index| &index.path));
-                if paths
-                    .into_iter()
-                    .any(|open| open == path || canonical.as_ref() == Some(open))
-                {
-                    return Err(Error::new(
-                        line,
-                        "COPY TO cannot overwrite an open table or its files",
-                    ));
-                }
-            }
-            Ok(())
-        };
-        check_destination(path)?;
+        self.areas.check_output_path(line, path, "COPY TO")?;
         if dbf {
-            check_destination(&with_extension(path, "dbt"))?;
+            self.areas
+                .check_output_path(line, &with_extension(path, "dbt"), "COPY TO")?;
         }
         let _lock = dbf.then(|| Table::lock_path(line, path)).transpose()?;
         let mut selection = Selection {

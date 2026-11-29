@@ -65,6 +65,7 @@ pub(crate) enum Command {
     Database(Box<DatabaseCommand>),
     DateFormat(DateFormat),
     Century(bool),
+    Exact(bool),
     Print(bool, Vec<Expression>),
     If(Expression, Vec<Statement>, Vec<Statement>),
     While(Expression, Vec<Statement>),
@@ -77,6 +78,15 @@ pub(crate) enum Command {
 
 #[derive(Debug)]
 pub(crate) enum ScreenCommand {
+    Prompt {
+        row: Expression,
+        col: Expression,
+        text: Expression,
+        message: Option<Expression>,
+    },
+    Menu(String),
+    Message(Option<Expression>, bool),
+    Wrap(bool),
     Position {
         row: Expression,
         col: Expression,
@@ -370,6 +380,8 @@ fn block(
                 "OFF" => false,
                 _ => return Err(Error::new(*line, "SET CENTURY requires ON or OFF")),
             })
+        } else if leading(tokens, "SET") && cursor.take_word("EXACT") {
+            Command::Exact(cursor.toggle()?)
         } else if let Some(screen) = cursor.screen_command()? {
             Command::Screen(Box::new(screen))
         } else if let Some(database) = cursor.database_command()? {
@@ -505,6 +517,19 @@ impl Cursor<'_> {
             [Token::Word(word)] if word.eq_ignore_ascii_case("CLS") => ScreenCommand::Clear,
             [Token::Word(word)] if word.eq_ignore_ascii_case("READ") => ScreenCommand::Read,
             tokens if leading(tokens, "CLEAR") && self.take_word("SCREEN") => ScreenCommand::Clear,
+            tokens if leading(tokens, "MENU") && self.take_word("TO") => {
+                ScreenCommand::Menu(self.name()?)
+            }
+            tokens if leading(tokens, "SET") && self.take_word("MESSAGE") => {
+                self.require_word("TO")?;
+                let row = (self.position < tokens.len())
+                    .then(|| self.expression(0, 0))
+                    .transpose()?;
+                ScreenCommand::Message(row, self.take_word("CENTER") || self.take_word("CENTRE"))
+            }
+            tokens if leading(tokens, "SET") && self.take_word("WRAP") => {
+                ScreenCommand::Wrap(self.toggle()?)
+            }
             tokens if leading(tokens, "SET") && self.take_word("CURSOR") => {
                 if self.take_word("ON") {
                     ScreenCommand::Cursor(true)
@@ -521,6 +546,14 @@ impl Cursor<'_> {
 
     fn at_command(&mut self) -> Result<ScreenCommand, Error> {
         let (row, col) = self.coordinate_pair()?;
+        if self.take_word("PROMPT") {
+            return Ok(ScreenCommand::Prompt {
+                row,
+                col,
+                text: self.expression(0, 0)?,
+                message: self.optional_clause("MESSAGE")?,
+            });
+        }
         if self.take_word("TO") {
             let (bottom, right) = self.coordinate_pair()?;
             let frame = if self.take_word("DOUBLE") {
@@ -569,7 +602,10 @@ impl Cursor<'_> {
             None
         };
         if say.is_none() && get.is_none() {
-            return Err(Error::new(self.line, "expected SAY, GET, BOX, or TO"));
+            return Err(Error::new(
+                self.line,
+                "expected SAY, GET, PROMPT, BOX, or TO",
+            ));
         }
         Ok(ScreenCommand::Position { row, col, say, get })
     }
@@ -578,6 +614,15 @@ impl Cursor<'_> {
         self.take_word(word)
             .then(|| self.expression(0, 0))
             .transpose()
+    }
+
+    fn toggle(&mut self) -> Result<bool, Error> {
+        if self.take_word("ON") {
+            Ok(true)
+        } else {
+            self.require_word("OFF")?;
+            Ok(false)
+        }
     }
 
     fn coordinate_pair(&mut self) -> Result<(Expression, Expression), Error> {

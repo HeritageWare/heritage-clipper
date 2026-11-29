@@ -10,6 +10,7 @@ pub(crate) enum DatabaseCommand {
     Select(Expression),
     Navigate(Navigation),
     SetDeleted(bool),
+    SetSoftSeek(bool),
     SetFilter(Option<Expression>),
     Append,
     Transfer {
@@ -221,12 +222,9 @@ impl Cursor<'_> {
             self.require_word("TO")?;
             Index(expression, self.filename(&[])?)
         } else if leading(tokens, "SET") && self.take_word("DELETED") {
-            SetDeleted(if self.take_word("ON") {
-                true
-            } else {
-                self.require_word("OFF")?;
-                false
-            })
+            SetDeleted(self.toggle()?)
+        } else if leading(tokens, "SET") && self.take_word("SOFTSEEK") {
+            SetSoftSeek(self.toggle()?)
         } else if leading(tokens, "SET") && self.take_word("FILTER") {
             self.require_word("TO")?;
             SetFilter(

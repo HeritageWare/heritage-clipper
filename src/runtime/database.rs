@@ -13,6 +13,7 @@ use super::{Locals, Runtime, Value, number};
 
 mod bulk;
 mod index;
+mod schema;
 mod storage;
 
 use index::Index;
@@ -26,6 +27,7 @@ pub(super) struct WorkAreas {
     areas: Vec<Option<Area>>,
     pub(super) current: usize,
     hide_deleted: bool,
+    soft_seek: bool,
     preview: Option<(usize, Table)>,
     evaluating_relation: bool,
     evaluating_scope: bool,
@@ -81,6 +83,7 @@ impl WorkAreas {
             areas: (0..MAX_AREAS).map(|_| None).collect(),
             current: 0,
             hide_deleted: false,
+            soft_seek: false,
             preview: None,
             evaluating_relation: false,
             evaluating_scope: false,
@@ -194,6 +197,27 @@ impl WorkAreas {
             path.file_name()
                 .ok_or_else(|| Error::new(line, "expected a data filename"))?,
         ))
+    }
+
+    fn check_output_path(&self, line: usize, path: &Path, operation: &str) -> Result<(), Error> {
+        let canonical = fs::canonicalize(path).ok();
+        for area in self.areas.iter().flatten() {
+            let memo = with_extension(&area.table.path, "dbt");
+            let lock = area.table.path.with_extension("dbf.lock");
+            let paths = [&area.table.path, &memo, &lock]
+                .into_iter()
+                .chain(area.indexes.iter().map(|index| &index.path));
+            if paths
+                .into_iter()
+                .any(|open| open == path || canonical.as_ref() == Some(open))
+            {
+                return Err(Error::new(
+                    line,
+                    format!("{operation} cannot overwrite an open table or its files"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn find_alias(&self, name: &str) -> Option<usize> {
@@ -480,11 +504,6 @@ impl WorkAreas {
         Ok(())
     }
 
-    fn seek(&mut self, line: usize, key: &Value) -> Result<(), Error> {
-        let hide_deleted = self.hide_deleted;
-        self.active_mut(line)?.seek(line, key, hide_deleted)
-    }
-
     pub fn position(&self, line: usize) -> Result<Position, Error> {
         let area = self.active(line)?;
         Ok(Position {
@@ -584,17 +603,30 @@ impl Area {
         self.found = false;
     }
 
-    fn seek(&mut self, line: usize, key: &Value, hide_deleted: bool) -> Result<(), Error> {
-        let index = self
-            .controlling()
-            .ok_or_else(|| Error::new(line, "SEEK requires an active NTX index"))?;
-        let record = index
-            .seek(line, key)?
-            .find(|record| !hide_deleted || !self.deleted(*record));
-        let empty = self.visible(hide_deleted).next().is_none();
-        self.record = record;
-        self.bof = empty;
-        self.found = record.is_some();
+    fn seek_candidates(
+        &self,
+        line: usize,
+        key: &Value,
+        soft: bool,
+    ) -> Result<impl Iterator<Item = (usize, bool)> + '_, Error> {
+        self.controlling()
+            .ok_or_else(|| Error::new(line, "SEEK requires an active NTX index"))?
+            .seek(line, key, soft)
+    }
+
+    fn seek(
+        &mut self,
+        line: usize,
+        key: &Value,
+        hide_deleted: bool,
+        soft: bool,
+    ) -> Result<(), Error> {
+        let hit = self
+            .seek_candidates(line, key, soft)?
+            .find(|(record, _)| !hide_deleted || !self.deleted(*record));
+        self.bof = hit.is_none() && self.visible(hide_deleted).next().is_none();
+        self.record = hit.map(|(record, _)| record);
+        self.found = hit.is_some_and(|(_, matched)| matched);
         Ok(())
     }
 
@@ -654,7 +686,10 @@ impl Runtime<'_, '_, '_> {
                 .expect("closing an area removes its incoming relations");
             if !matches!(key, Value::Nil) && child.controlling().is_some() {
                 // A key outside the controlling index's type or width cannot match.
-                if child.seek(line, &key, self.areas.hide_deleted).is_err() {
+                if child
+                    .seek(line, &key, self.areas.hide_deleted, false)
+                    .is_err()
+                {
                     child.go(0);
                 }
             } else {
@@ -709,6 +744,7 @@ impl Runtime<'_, '_, '_> {
                 self.areas.select(line, &value)?;
             }
             DatabaseCommand::SetDeleted(hide) => self.areas.hide_deleted = *hide,
+            DatabaseCommand::SetSoftSeek(enabled) => self.areas.soft_seek = *enabled,
             DatabaseCommand::SetFilter(expression) => {
                 let area = self.areas.active_mut(line)?;
                 area.filter = expression
@@ -781,7 +817,7 @@ impl Runtime<'_, '_, '_> {
             }
             DatabaseCommand::Seek(expression) => {
                 let key = self.evaluate(line, expression, locals, nesting)?;
-                self.areas.seek(line, &key)?;
+                self.filtered_seek(line, &key, nesting)?;
                 self.sync_relations(line, nesting)?;
             }
             _ => self.bulk_command(line, command, locals, nesting)?,

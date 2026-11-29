@@ -14,6 +14,7 @@ const HEADER: usize = 32;
 const DESCRIPTOR: usize = 32;
 const BLOCK: usize = 512;
 const MAX_RECORDS: usize = 100_000;
+const MAX_CHARACTER_WIDTH: usize = 64_000;
 pub(super) const MAX_FILE: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -41,6 +42,22 @@ impl Field {
     pub fn bytes<'a>(&self, record: &'a [u8]) -> &'a [u8] {
         &record[self.start..self.start + self.length]
     }
+
+    pub fn valid_width(kind: u8, length: usize, decimals: usize) -> bool {
+        match kind {
+            b'C' => (1..=MAX_CHARACTER_WIDTH).contains(&length) && decimals == 0,
+            b'N' | b'F' => {
+                length <= u8::MAX as usize
+                    && length > decimals
+                    && decimals <= 18
+                    && (decimals == 0 || length > decimals + 1)
+            }
+            b'D' => length == 8 && decimals == 0,
+            b'L' => length == 1 && decimals == 0,
+            b'M' => length == 10 && decimals == 0,
+            _ => false,
+        }
+    }
 }
 
 impl Table {
@@ -67,9 +84,22 @@ impl Table {
         if descriptors.is_empty() || !descriptors.len().is_multiple_of(DESCRIPTOR) {
             return Err(invalid());
         }
+        let descriptors = descriptors.as_chunks::<DESCRIPTOR>().0;
+        // Some DBF writers leave the character field decimal byte unused.
+        // Use extended widths when they account for the declared record size.
+        let extended_width = 1 + descriptors
+            .iter()
+            .map(|descriptor| {
+                if descriptor[11] == b'C' {
+                    le16(descriptor, 16) as usize
+                } else {
+                    descriptor[16] as usize
+                }
+            })
+            .sum::<usize>();
         let mut fields: Vec<Field> = Vec::new();
         let mut start = 1;
-        for descriptor in descriptors.as_chunks::<DESCRIPTOR>().0 {
+        for descriptor in descriptors {
             let name_end = descriptor[..11]
                 .iter()
                 .position(|byte| *byte == 0)
@@ -79,28 +109,22 @@ impl Table {
                 .trim_ascii()
                 .to_ascii_uppercase();
             let kind = descriptor[11];
-            let length = descriptor[16] as usize;
-            let decimals = descriptor[17] as usize;
-            let valid_length = match kind {
-                b'C' => length > 0,
-                b'N' | b'F' => {
-                    length > decimals && decimals <= 18 && (decimals == 0 || length > decimals + 1)
-                }
-                b'D' => length == 8,
-                b'L' => length == 1,
-                b'M' => length == 10,
-                _ => {
-                    return Err(Error::new(
-                        line,
-                        format!("unsupported DBF field type {}", char::from(kind)),
-                    ));
-                }
+            if !matches!(kind, b'C' | b'N' | b'F' | b'D' | b'L' | b'M') {
+                return Err(Error::new(
+                    line,
+                    format!("unsupported DBF field type {}", char::from(kind)),
+                ));
+            }
+            let (length, decimals) = match kind {
+                b'C' if extended_width == width => (le16(descriptor, 16) as usize, 0),
+                b'N' | b'F' => (descriptor[16] as usize, descriptor[17] as usize),
+                _ => (descriptor[16] as usize, 0),
             };
             if name.is_empty()
                 || !name
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                || !valid_length
+                || !Field::valid_width(kind, length, decimals)
                 || fields.iter().any(|field| field.name == name)
             {
                 return Err(invalid());
@@ -161,31 +185,63 @@ impl Table {
         })
     }
 
+    pub fn create(line: usize, path: PathBuf, mut fields: Vec<Field>) -> Result<(), Error> {
+        let header_len = HEADER + fields.len() * DESCRIPTOR + 1;
+        let width = 1 + fields.iter().map(|field| field.length).sum::<usize>();
+        let (Ok(header_size), Ok(record_size)) = (u16::try_from(header_len), u16::try_from(width))
+        else {
+            return Err(Error::new(line, "DBF schema exceeds the layout limits"));
+        };
+        let mut header = vec![0; header_len];
+        let mut offset = 1;
+        for (field, descriptor) in fields.iter_mut().zip(
+            header[HEADER..header_len - 1]
+                .as_chunks_mut::<DESCRIPTOR>()
+                .0,
+        ) {
+            field.start = offset;
+            descriptor[..field.name.len()].copy_from_slice(field.name.as_bytes());
+            descriptor[11] = field.kind;
+            descriptor[12..16].copy_from_slice(&(offset as u32).to_le_bytes());
+            if field.kind == b'C' {
+                descriptor[16..18].copy_from_slice(&(field.length as u16).to_le_bytes());
+            } else {
+                descriptor[16] = field.length as u8;
+                descriptor[17] = field.decimals as u8;
+            }
+            offset += field.length;
+        }
+        header[8..10].copy_from_slice(&header_size.to_le_bytes());
+        header[10..12].copy_from_slice(&record_size.to_le_bytes());
+        header[header_len - 1] = 0x0d;
+        let _lock = Self::lock_path(line, &path)?;
+        let memo_path = with_extension(&path, "dbt");
+        let memo = output_memo(line, &memo_path, &fields)?;
+        header[0] = if memo.is_some() { 0x83 } else { 0x03 };
+        let table = Self {
+            path,
+            records: Vec::new(),
+            header,
+            fields,
+            width,
+            eof_marker: true,
+            memo_path,
+            memo,
+        };
+        let (dbf, memo) = table.stage_copy(line)?;
+        if let Some(memo) = memo {
+            memo.commit(line)?;
+        }
+        dbf.commit(line)
+    }
+
     pub fn blank(&self) -> Vec<u8> {
         vec![b' '; self.width]
     }
 
     pub fn empty_copy(&self, line: usize, path: &Path) -> Result<Self, Error> {
         let memo_path = with_extension(path, "dbt");
-        let memo = if self.fields.iter().any(|field| field.kind == b'M') {
-            let mut memo = if memo_path
-                .try_exists()
-                .map_err(|error| io_error(line, &memo_path, error))?
-            {
-                let bytes = read(line, &memo_path)?;
-                if bytes.len() < BLOCK || !bytes.len().is_multiple_of(BLOCK) {
-                    return Err(Error::new(line, "invalid 512-byte DBT block layout"));
-                }
-                bytes
-            } else {
-                vec![0; BLOCK]
-            };
-            let blocks = (memo.len() / BLOCK) as u32;
-            memo[..4].copy_from_slice(&blocks.to_le_bytes());
-            Some(memo)
-        } else {
-            None
-        };
+        let memo = output_memo(line, &memo_path, &self.fields)?;
         Ok(Self {
             memo_path,
             memo,
@@ -510,6 +566,28 @@ impl Table {
             .transpose()?;
         Ok((dbf, memo))
     }
+}
+
+fn output_memo(line: usize, path: &Path, fields: &[Field]) -> Result<Option<Vec<u8>>, Error> {
+    if !fields.iter().any(|field| field.kind == b'M') {
+        return Ok(None);
+    }
+    // Retain existing blocks until the replacement DBF has been committed.
+    let mut memo = if path
+        .try_exists()
+        .map_err(|error| io_error(line, path, error))?
+    {
+        let bytes = read(line, path)?;
+        if bytes.len() < BLOCK || !bytes.len().is_multiple_of(BLOCK) {
+            return Err(Error::new(line, "invalid 512-byte DBT block layout"));
+        }
+        bytes
+    } else {
+        vec![0; BLOCK]
+    };
+    let blocks = (memo.len() / BLOCK) as u32;
+    memo[..4].copy_from_slice(&blocks.to_le_bytes());
+    Ok(Some(memo))
 }
 
 pub(super) struct TableLock(File);

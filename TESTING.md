@@ -78,3 +78,13 @@ cargo test --locked --test stage_4d
 The evaluator tests cover byte positions and character conversion, signed rounding and decimal math, date names, array sharing and recursive cloning, codeblock calls, lazy conditionals, memo files, and line wrapping. Database tests check per-area filters in indexed traversal, record scopes, aggregates, native DBF and memo transfer, SDF and delimited bytes, failed imports, and reopened indexes after `PACK` and `ZAP`.
 
 Stage 4D uses independently authored, synthetic fixtures under Apache-2.0 and carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. Published CA-Clipper 5.3 documentation guides overlapping behavior. [AScan()](https://harbour.github.io/doc/clc53.html#ascan) · [MemoLine()](https://harbour.github.io/doc/clc53.html#memoline) · [COPY TO](https://harbour.github.io/doc/clc53.html#copy-to-cmd) · [APPEND FROM](https://harbour.github.io/doc/clc53.html#append-from-cmd) · [dbEval()](https://harbour.github.io/doc/clc53.html#dbeval) · [PACK](https://harbour.github.io/doc/clc53.html#pack-cmd) · [ZAP](https://harbour.github.io/doc/clc53.html#zap-cmd)
+
+## Stage 5G checks
+
+```sh
+cargo test --locked --test stage_5g
+```
+
+Headless tests check menu choices and message placement, alert highlighting and screen restoration, and byte-exact CP437 screen rectangles. Database tests cover comparison settings, seeks through deleted or filtered keys, schema creation and reopen, and ordinal field writes that refresh attached indexes.
+
+Stage 5G uses independently authored, synthetic fixtures under Apache-2.0 and carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. Published CA-Clipper 5.3 documentation guides overlapping behavior. [PROMPT](https://harbour.github.io/doc/clc53.html#at-prompt-cmd) · [MENU TO](https://harbour.github.io/doc/clc53.html#menu-to-cmd) · [Alert()](https://harbour.github.io/doc/clc53.html#alert) · [SaveScreen()](https://harbour.github.io/doc/clc53.html#savescreen) · [SET EXACT](https://harbour.github.io/doc/clc53.html#set-exact-cmd) · [SET SOFTSEEK](https://harbour.github.io/doc/clc53.html#set-softseek-cmd) · [dbCreate()](https://harbour.github.io/doc/clc53.html#dbcreate) · [dbStruct()](https://harbour.github.io/doc/clc53.html#dbstruct)

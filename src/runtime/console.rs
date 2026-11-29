@@ -10,7 +10,9 @@ use super::{MAX_TEXT_BYTES, Slot, Value, number, step};
 use crate::Error;
 
 mod field;
+mod menus;
 use field::Field;
+use menus::Menus;
 
 #[derive(Clone, Copy)]
 pub(super) struct Position {
@@ -60,6 +62,7 @@ impl Rectangle {
 const DEFAULT_COLORS: &[u8] = b"W/N,N/W";
 const COLOR_PAIRS: usize = 5;
 const MAX_FIELDS: usize = 256;
+pub(super) const MAX_ALERT_OPTIONS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Colors {
@@ -155,6 +158,7 @@ pub(super) struct Console<'backend> {
     color_spec: Rc<[u8]>,
     fields: Vec<Field>,
     insert: bool,
+    menus: Menus,
 }
 
 impl<'backend> Console<'backend> {
@@ -167,6 +171,7 @@ impl<'backend> Console<'backend> {
             color_spec: Rc::from(DEFAULT_COLORS),
             fields: Vec::new(),
             insert: false,
+            menus: Menus::default(),
         }
     }
 
@@ -312,15 +317,14 @@ impl<'backend> Console<'backend> {
     }
 
     pub fn save(&self, rect: Rectangle) -> Value {
-        let Rectangle { start, end } = rect;
-        let region = self
-            .buffer
-            .save_region(start.row, start.col, end.row, end.col);
-        let bytes = region
-            .cells()
-            .iter()
-            .flat_map(|cell| [cell.ch, cell.attr.to_dos_byte()])
-            .collect::<Vec<_>>();
+        let rect = rect.clipped();
+        let mut bytes = Vec::with_capacity(rect.width() * rect.height() * 2);
+        for row in rect.start.row..=rect.end.row {
+            for col in rect.start.col..=rect.end.col {
+                let cell = self.buffer.cell(row, col).unwrap();
+                bytes.extend_from_slice(&[cell.ch, cell.attr.to_dos_byte()]);
+            }
+        }
         Value::Text(Rc::from(bytes))
     }
 
@@ -330,17 +334,14 @@ impl<'backend> Console<'backend> {
         if bytes.len() != width * height * 2 {
             return Err(Error::new(line, "screen data does not match the rectangle"));
         }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        // SavedRegion's constructor is private. Decode into a region through the shared buffer.
-        let mut decoded = ScreenBuffer::new(self.buffer.code_page());
         for (index, &[ch, attr]) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            decoded.set_cell(index / width, index % width, ch, Attr::from_dos_byte(attr));
+            self.buffer.set_cell(
+                rect.start.row + index / width,
+                rect.start.col + index % width,
+                ch,
+                Attr::from_dos_byte(attr),
+            );
         }
-        let region = decoded.save_region(0, 0, height - 1, width - 1);
-        self.buffer
-            .restore_region(rect.start.row, rect.start.col, &region);
         Ok(())
     }
 
