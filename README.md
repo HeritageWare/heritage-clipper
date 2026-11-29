@@ -1,6 +1,6 @@
 # HeritageWare Clipper
 
-Independent source interpreter targeting CA-Clipper 5.2e on DOS. The source profile runs small ASCII PRGs, supports an 80×25 CP437 text console, and reads and writes a bounded DBFNTX table profile. Stage 6G adds cursor positioning, device output, screen scrolling, and functional work-area operations. These additions carry `implemented-unverified` evidence for CA-Clipper 5.2e DOS. [Testing](TESTING.md#stage-6g-checks)
+Independent source interpreter targeting CA-Clipper 5.2e on DOS. The source profile runs small ASCII PRGs, supports an 80×25 CP437 text console, and reads and writes a bounded DBFNTX table profile. Stage 7G adds workspace-scoped binary file handles and directory listings. These additions carry `implemented-unverified` evidence for CA-Clipper 5.2e DOS. [Testing](TESTING.md#stage-7g-checks)
 
 ## Run from a checkout
 
@@ -109,7 +109,7 @@ During debug execution, `ALTD()` pauses at its call site. In this demo, press G,
 ## Source profile
 
 - A program with top-level statements or an initial `PROCEDURE Main` or `FUNCTION Main`, followed by optional named procedures and functions. Callable names use their first ten characters, ignoring ASCII case. Every call gets fresh locals.
-- `PROCEDURE name(a, b)` and `FUNCTION name(a, b)` declare positional local parameters. Calls use `DO name`, `DO name WITH x, y`, or `name(x, y)`. A bare local passed with `DO ... WITH` shares its storage with the callee parameter. Other supported arguments pass by value. Missing arguments and comma-delimited empty slots bind `NIL`. Surplus arguments are evaluated and discarded.
+- `PROCEDURE name(a, b)` and `FUNCTION name(a, b)` declare positional local parameters. Calls use `DO name`, `DO name WITH x, y`, or `name(x, y)`. A bare local passed with `DO ... WITH` or an explicit `@local` in a parenthesized call shares its storage with the callee parameter. Other arguments pass by value. Missing arguments and comma-delimited empty slots bind `NIL`. Surplus arguments are evaluated and discarded.
 - A parenthesized call in an expression uses the value returned by `RETURN expression`. Bare `RETURN` and reaching the end of the callable body yield `NIL`. A call used as a statement discards the return value.
 - Case-insensitive ASCII names, `LOCAL` declarations before executable statements, and `:=` assignment to a local. Duplicate locals and local declarations that reuse a parameter name fail before execution.
 - Single- or double-quoted character literals, checked signed 64-bit integers, fixed-point decimals with up to 18 fractional digits, `.T.`, `.F.`, and `NIL`.
@@ -177,13 +177,20 @@ Type `6175550199`, `b7`, `1234,50`, and `01032028`, using Tab to advance. Press 
 - `COPY TO file [FOR expression]` exports visible records to a new DBF. `APPEND FROM file [FOR expression]` imports matching fields into the active table and evaluates its condition against source rows. Both accept `SDF` for fixed-width text, `DELIMITED` for comma-separated fields, `DELIMITED WITH character` for a custom quote character, and `DELIMITED WITH BLANK` for space-separated fields. Text formats omit memo fields and use DOS record and EOF markers. Native transfers include memo values and keep deletion flags when `SET DELETED` is off.
 - `PACK` removes deleted DBF records and positions at the first logical record. `ZAP` empties the DBF and resets its memo file when present. Both update every attached index.
 
+## Stage 7G file and directory functions
+
+- `FCREATE()` creates or truncates a file and opens it for reading and writing. `FOPEN()` opens an existing file in read, write, or read/write mode (`0`, `1`, or `2`). Each run has 32 reusable handles. `FERROR()` reports the DOS status of the last low-level file operation.
+- `FREAD(handle, @buffer, count)` replaces the bytes read at the start of an initialized local buffer and returns the count. `FREADSTR()` returns the bytes before the first NUL and advances by the bytes actually read. `FWRITE()` accepts an optional count, and a zero-byte write sets the file length to the current position. `FSEEK()` supports offsets from the start, current position, or end. `FCLOSE()` releases a handle.
+- `FERASE()` removes a file. `FRENAME()` moves a file to an unused name. These functions resolve relative paths under the program data directory, accept DOS or host separators, and reject absolute paths, parent traversal, symbolic links, hard-linked files, and device names. File names use the host filesystem's casing rules for direct opens.
+- `DIRECTORY([fileSpec [, attributes]])` defaults to `*.*` and matches DOS wildcards without regard to case. Each row contains the name, byte size, modification date, local modification time, and attribute string. `D`, `H`, and `S` include directories, hidden files, and system files. `FCREATE()` applies read-only permissions on close and tracks DOS hidden and system flags for the current run. Listings are bounded to 4,096 matches and 65,536 scanned entries. The program data directory is the virtual drive root, so `CURDIR()` returns the empty root string.
+
 <a id="b-p2-boundaries"></a>
 
 ## Profile boundaries
 
 The profile covers 32 work areas and 16 MiB per DBF, DBT, NTX, or bulk text file, with up to 100,000 DBF records. Character fields retain fixed-width OEM bytes and character index keys use byte order. Each area can attach up to 15 single-tag, ascending, non-unique indexes and set one outgoing relation. The profile excludes circular and additive relations, DBT block reuse during normal edits and `PACK`, legacy multi-user locking protocols, and other RDDs.
 
-`ACHOICE()` user callbacks and macro-based menu availability, general object classes, GET `WHEN` and `VALID` callbacks and custom validation messages, explicit `@` references, `PARAMETERS`, command-line parameters, external calls, and DOS `.OBJ`/`.EXE` linking and execution remain outside the profile.
+`ACHOICE()` user callbacks and macro-based menu availability, general object classes, GET `WHEN` and `VALID` callbacks and custom validation messages, `PARAMETERS`, command-line parameters, external calls, and DOS `.OBJ`/`.EXE` linking and execution remain outside the profile.
 
 `DBEDIT()` uses field names and supports read-only browsing in rectangles at least three rows high. `MEMOEDIT()` supports up to 64 KiB of text and scrolls long lines horizontally. Additional positional arguments, user callbacks, and expression-based `DBEDIT()` columns are outside this release. Debugger inspection covers routine frames and scalar previews of local values. Breakpoints use physical line numbers shared across the main PRG and its includes. Watches, evaluation, local modification, and step-over are outside this release.
 

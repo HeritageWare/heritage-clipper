@@ -8,9 +8,18 @@ description = "An independent source interpreter for a bounded Clipper profile"
 publish = false
 
 [dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 heritage-dos-console = { path = "../heritage-dos-console" }
 xbase-core = { git = "https://github.com/HeritageWare/xbase-core.git", rev = "30a3de5a4c33ca25e747fd6502453954f843b859" }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[target."cfg(unix)".dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target."cfg(windows)".dependencies]
+winsafe = { version = "0.0.29", features = ["kernel"] }
+winx = "0.36.4"

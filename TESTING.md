@@ -98,3 +98,14 @@ cargo test --locked --test stage_6g
 Console tests inspect cursor coordinates, CP437 bytes, temporary color overrides, and screen attributes after scrolling in both axes. Database tests cover work-area reuse, sharing and read-only flags, record navigation and relations, indexed seeks, persisted mutations, order focus, and codeblock filters and evaluation scopes.
 
 Stage 6G uses independently authored, synthetic fixtures under Apache-2.0 and carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. Published CA-Clipper 5.3 documentation guides overlapping behavior. [SetPos()](https://harbour.github.io/doc/clc53.html#setpos) · [DevOut()](https://harbour.github.io/doc/clc53.html#devout) · [Scroll()](https://harbour.github.io/doc/clc53.html#scroll) · [dbUseArea()](https://harbour.github.io/doc/clc53.html#dbusearea) · [dbSeek()](https://harbour.github.io/doc/clc53.html#dbseek) · [dbSetFilter()](https://harbour.github.io/doc/clc53.html#dbsetfilter) · [dbEval()](https://harbour.github.io/doc/clc53.html#dbeval) · [ordSetFocus()](https://harbour.github.io/doc/clc53.html#ordsetfocus)
+
+## Stage 7G checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test
+cargo test --locked --test stage_7g
+```
+
+The Stage 7G tests exercise the live evaluator and CLI with independently authored, synthetic fixtures under Apache-2.0. They check byte-exact reads and writes, reference buffers, cursor movement, EOF, handle reuse, DOS error status, rename and erase, workspace containment, directory row types and wildcards, and the virtual drive root. The CA-Clipper 5.2e DOS target carries `implemented-unverified` evidence. Published CA-Clipper 5.3 documentation guides overlapping behavior. [FCREATE()](https://harbour.github.io/doc/clc53.html#fcreate) · [FREAD()](https://harbour.github.io/doc/clc53.html#fread) · [FREADSTR()](https://harbour.github.io/doc/clc53.html#freadstr) · [FERROR()](https://harbour.github.io/doc/clc53.html#ferror) · [DIRECTORY()](https://harbour.github.io/doc/clc53.html#directory) · [CURDIR()](https://harbour.github.io/doc/clc53.html#curdir)

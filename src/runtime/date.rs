@@ -9,7 +9,7 @@ const EPOCH: u16 = 1900;
 pub(crate) struct Date(Option<NaiveDate>);
 
 impl Date {
-    fn from_parts(year: u16, month: u16, day: u16) -> Option<Self> {
+    pub(super) fn from_parts(year: u16, month: u16, day: u16) -> Option<Self> {
         if !(1..=9999).contains(&year) {
             return None;
         }

@@ -19,6 +19,7 @@ mod date;
 pub(crate) use date::DateFormat;
 mod database;
 mod debugger;
+mod file_io;
 mod language;
 mod value;
 pub(crate) use value::{Decimal, Value};
@@ -32,6 +33,7 @@ use controls::{Browse, Column};
 use database::{DatabaseFunction, WorkAreas};
 use date::DateSettings;
 use debugger::Debugger;
+use file_io::{FileFunction, Files};
 use language::Codeblock;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -84,6 +86,7 @@ fn execute(
         browses: Vec::new(),
         columns: Vec::new(),
         areas: WorkAreas::new(directory),
+        files: Files::new(directory),
         dates: DateSettings::default(),
         exact: false,
         debugger: debug.then(|| Debugger::new(&program.entry)),
@@ -139,6 +142,7 @@ struct Runtime<'program, 'output, 'backend> {
     browses: Vec<Browse>,
     columns: Vec<Column>,
     areas: WorkAreas,
+    files: Files,
     dates: DateSettings,
     exact: bool,
     debugger: Option<Debugger>,
@@ -177,9 +181,11 @@ impl Runtime<'_, '_, '_> {
         let procedure = self.procedures.get(name);
         let builtin = Builtin::named(name);
         let database = DatabaseFunction::named(name);
+        let file = FileFunction::named(name);
         if procedure.is_none()
             && builtin.is_none()
             && database.is_none()
+            && file.is_none()
             && !language::extension(name)
         {
             return Err(Error::new(line, format!("unknown procedure {name}")));
@@ -224,14 +230,17 @@ impl Runtime<'_, '_, '_> {
             }
             result
         } else {
-            let values: Vec<_> = slots
-                .into_iter()
-                .map(|slot| slot.borrow().clone())
-                .collect();
+            let values: Vec<_> = slots.iter().map(|slot| slot.borrow().clone()).collect();
             if let Some(builtin) = builtin {
                 builtin.execute(line, &values, &mut self.output, self.dates)
             } else if let Some(database) = database {
                 self.database_function(line, database, &values, nesting)
+            } else if let Some(file) = file {
+                let buffer = match arguments.get(1) {
+                    Some(Argument::Reference(name)) if locals.contains_key(name) => Some(&slots[1]),
+                    _ => None,
+                };
+                self.file_function(line, file, &values, buffer)
             } else if name == "ALTD" {
                 language::arity(line, &values, 0, 0)?;
                 if self.debugger.as_ref().is_some_and(Debugger::stops_at_altd) {

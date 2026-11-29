@@ -418,7 +418,7 @@ fn block(
         } else if leading(tokens, "DO") && matches!(tokens.get(1), Some(Token::Word(_))) {
             let name = procedure_symbol(&cursor.name()?);
             let arguments = if cursor.take_word("WITH") {
-                cursor.arguments(true, 0)?
+                cursor.arguments(ArgumentStyle::Command, 0)?
             } else {
                 Vec::new()
             };
@@ -501,6 +501,13 @@ fn consume(
     }
     *position += 1;
     Ok(true)
+}
+
+#[derive(Clone, Copy)]
+enum ArgumentStyle {
+    Command,
+    Function,
+    Method,
 }
 
 struct Cursor<'a> {
@@ -672,16 +679,20 @@ impl Cursor<'_> {
         }
     }
 
-    fn parenthesized_arguments(&mut self, depth: usize) -> Result<Vec<Argument>, Error> {
+    fn parenthesized_arguments(
+        &mut self,
+        style: ArgumentStyle,
+        depth: usize,
+    ) -> Result<Vec<Argument>, Error> {
         if self.take(&Token::Close) {
             return Ok(Vec::new());
         }
-        let arguments = self.arguments(false, depth)?;
+        let arguments = self.arguments(style, depth)?;
         self.close_parenthesis()?;
         Ok(arguments)
     }
 
-    fn arguments(&mut self, command_form: bool, depth: usize) -> Result<Vec<Argument>, Error> {
+    fn arguments(&mut self, style: ArgumentStyle, depth: usize) -> Result<Vec<Argument>, Error> {
         if self.position == self.tokens.len() {
             return Err(Error::new(self.line, "expected procedure argument"));
         }
@@ -692,11 +703,16 @@ impl Cursor<'_> {
             }
             let argument = match self.tokens.get(self.position) {
                 None | Some(Token::Comma | Token::Close) => Argument::Omitted,
+                Some(Token::At) if matches!(style, ArgumentStyle::Function) => {
+                    self.position += 1;
+                    Argument::Reference(self.name()?)
+                }
                 _ => {
                     let start = self.position;
                     match self.expression(0, depth)? {
                         Expression::Variable(name)
-                            if command_form && self.position == start + 1 =>
+                            if matches!(style, ArgumentStyle::Command)
+                                && self.position == start + 1 =>
                         {
                             Argument::Reference(name)
                         }
@@ -746,7 +762,8 @@ impl Cursor<'_> {
             Some(Token::Nil) => Expression::Literal(Value::Nil),
             Some(Token::Word(name)) => {
                 if self.take(&Token::Open) {
-                    let arguments = self.parenthesized_arguments(depth + 1)?;
+                    let arguments =
+                        self.parenthesized_arguments(ArgumentStyle::Function, depth + 1)?;
                     Expression::Call(procedure_symbol(name), arguments)
                 } else if self.take(&Token::Arrow) {
                     Expression::Field(name.to_ascii_uppercase(), self.name()?)
@@ -775,7 +792,7 @@ impl Cursor<'_> {
                 let name = self.name()?;
                 let args = self
                     .take(&Token::Open)
-                    .then(|| self.parenthesized_arguments(depth + 1))
+                    .then(|| self.parenthesized_arguments(ArgumentStyle::Method, depth + 1))
                     .transpose()?;
                 left = Expression::Member(Box::new(left), name, args);
                 continue;
