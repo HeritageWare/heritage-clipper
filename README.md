@@ -1,6 +1,6 @@
 # HeritageWare Clipper
 
-Independent source interpreter targeting CA-Clipper 5.2e on DOS. The source profile runs small ASCII PRGs, supports an 80×25 CP437 text console, and reads and writes a bounded DBFNTX table profile. Stage 7G adds workspace-scoped binary file handles and directory listings. These additions carry `implemented-unverified` evidence for CA-Clipper 5.2e DOS. [Testing](TESTING.md#stage-7g-checks)
+Independent source interpreter targeting CA-Clipper 5.2e on DOS. The source profile runs small ASCII PRGs, supports an 80×25 CP437 text console, and reads and writes a bounded DBFNTX table profile. Stage 9D adds structured recovery and single-process work-area locks. These additions carry `implemented-unverified` evidence for CA-Clipper 5.2e DOS. [Testing](TESTING.md#stage-9d-checks)
 
 ## Run from a checkout
 
@@ -184,11 +184,18 @@ Type `6175550199`, `b7`, `1234,50`, and `01032028`, using Tab to advance. Press 
 - `FERASE()` removes a file. `FRENAME()` moves a file to an unused name. These functions resolve relative paths under the program data directory, accept DOS or host separators, and reject absolute paths, parent traversal, symbolic links, hard-linked files, and device names. File names use the host filesystem's casing rules for direct opens.
 - `DIRECTORY([fileSpec [, attributes]])` defaults to `*.*` and matches DOS wildcards without regard to case. Each row contains the name, byte size, modification date, local modification time, and attribute string. `D`, `H`, and `S` include directories, hidden files, and system files. `FCREATE()` applies read-only permissions on close and tracks DOS hidden and system flags for the current run. Listings are bounded to 4,096 matches and 65,536 scanned entries. The program data directory is the virtual drive root, so `CURDIR()` returns the empty root string.
 
+## Stage 9D recovery and work-area locks
+
+- `BEGIN SEQUENCE` supports nesting and ends with `END` or `END SEQUENCE`. `BREAK` and `BREAK([value])` unwind through calls to the nearest active sequence. `RECOVER USING variable` assigns the value to the target variable. A sequence without `RECOVER` resumes after `END`.
+- `ERRORBLOCK([handler])` returns the previous codeblock and can install a new one. The handler receives an error object with `Description`, `CanDefault`, `CanRetry`, and `CanSubstitute` properties. A handler can call `BREAK()` for local recovery. Normal handler completion propagates the original diagnostic.
+- `RLOCK()` and `DBRLOCK()` replace the selected area's locks with a lock on its current record. `DBRLOCK(nRec)` adds a record lock. `FLOCK()` replaces record locks with a file lock. `DBRLOCKLIST()` returns the selected area's record locks in acquisition order. `DBRUNLOCK([nRec])` releases one or all record locks. `UNLOCK` and `DBUNLOCK()` release the selected area's locks. `UNLOCK ALL` and `DBUNLOCKALL()` release locks in every area.
+- `NETERR([lNewVal])` reads the previous run-wide flag and optionally sets a new value. The flag starts at `.F.`.
+
 <a id="b-p2-boundaries"></a>
 
 ## Profile boundaries
 
-The profile covers 32 work areas and 16 MiB per DBF, DBT, NTX, or bulk text file, with up to 100,000 DBF records. Character fields retain fixed-width OEM bytes and character index keys use byte order. Each area can attach up to 15 single-tag, ascending, non-unique indexes and set one outgoing relation. The profile excludes circular and additive relations, DBT block reuse during normal edits and `PACK`, legacy multi-user locking protocols, and other RDDs.
+The profile covers 32 work areas and 16 MiB per DBF, DBT, NTX, or bulk text file, with up to 100,000 DBF records. Character fields retain fixed-width OEM bytes and character index keys use byte order. Each area can attach up to 15 single-tag, ascending, non-unique indexes and set one outgoing relation. Work-area locks are advisory within one interpreter run. The profile excludes circular and additive relations, DBT block reuse during normal edits and `PACK`, and other RDDs.
 
 `ACHOICE()` user callbacks and macro-based menu availability, general object classes, GET `WHEN` and `VALID` callbacks and custom validation messages, `PARAMETERS`, command-line parameters, external calls, and DOS `.OBJ`/`.EXE` linking and execution remain outside the profile.
 

@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use super::super::language::{arity, block_id};
 use super::super::{
-    Decimal, Locals, Runtime, Value, decimal, display, logical, number, numeric, text,
+    Decimal, Execution, Locals, Runtime, Value, decimal, display, logical, number, numeric, text,
 };
 use super::{Condition, DatabaseCommand, Expression};
 use crate::Error;
@@ -32,20 +32,20 @@ impl Runtime<'_, '_, '_> {
         key: &Value,
         soft: bool,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         let hide_deleted = self.areas.hide_deleted;
         let area = self.areas.active_mut(line)?;
         let Some(filter) = area.filter.clone() else {
-            return area.seek(line, key, hide_deleted, soft);
+            return Ok(area.seek(line, key, hide_deleted, soft)?);
         };
         let candidates: Vec<_> = area.seek_candidates(line, key, soft)?.collect();
         let bof = area.visible(hide_deleted).next().is_none();
         for (record, matched) in candidates {
             if self.record_passes(line, record, &filter.condition, nesting)? {
-                return self.scanned_position(line, Some(record), false, matched);
+                return Ok(self.scanned_position(line, Some(record), false, matched)?);
             }
         }
-        self.scanned_position(line, None, bof, false)
+        Ok(self.scanned_position(line, None, bof, false)?)
     }
 
     pub(super) fn filtered_edge(
@@ -53,10 +53,10 @@ impl Runtime<'_, '_, '_> {
         line: usize,
         bottom: bool,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         let area = self.areas.active(line)?;
         let Some(filter) = area.filter.clone() else {
-            return self.areas.top(line, bottom);
+            return Ok(self.areas.top(line, bottom)?);
         };
         let count = area.table.records.len();
         for offset in 0..count {
@@ -66,7 +66,7 @@ impl Runtime<'_, '_, '_> {
                 return Ok(());
             }
         }
-        self.scanned_position(line, None, true, false)
+        Ok(self.scanned_position(line, None, true, false)?)
     }
 
     pub(super) fn filtered_skip(
@@ -74,10 +74,10 @@ impl Runtime<'_, '_, '_> {
         line: usize,
         delta: i64,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         let area = self.areas.active(line)?;
         let Some(filter) = area.filter.clone().filter(|_| delta != 0) else {
-            return self.areas.skip(line, delta);
+            return Ok(self.areas.skip(line, delta)?);
         };
         let count = area.table.records.len();
         let current = area.record;
@@ -108,7 +108,7 @@ impl Runtime<'_, '_, '_> {
             return Ok(());
         }
         let bof = current.is_none() && self.areas.active(line)?.bof;
-        self.scanned_position(line, None, bof, false)
+        Ok(self.scanned_position(line, None, bof, false)?)
     }
 
     fn record_passes(
@@ -117,7 +117,7 @@ impl Runtime<'_, '_, '_> {
         record: usize,
         condition: &Condition,
         nesting: usize,
-    ) -> Result<bool, Error> {
+    ) -> Execution<bool> {
         if self.areas.hide_deleted && self.areas.active(line)?.deleted(record) {
             return Ok(false);
         }
@@ -131,20 +131,20 @@ impl Runtime<'_, '_, '_> {
         line: usize,
         condition: &Condition,
         nesting: usize,
-    ) -> Result<bool, Error> {
+    ) -> Execution<bool> {
         let result = self.in_record_scope(|runtime| match condition {
             Condition::Expression { expression, locals } => {
                 runtime.evaluate(line, expression, locals, nesting)
             }
             Condition::Block(block) => runtime.evaluate_block(line, *block, &[], nesting),
         })?;
-        logical(line, &result)
+        Ok(logical(line, &result)?)
     }
 
     fn in_record_scope<T>(
         &mut self,
-        evaluate: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+        evaluate: impl FnOnce(&mut Self) -> Execution<T>,
+    ) -> Execution<T> {
         let previous = self.areas.evaluating_scope;
         self.areas.evaluating_scope = true;
         let result = evaluate(self);
@@ -172,10 +172,10 @@ impl Runtime<'_, '_, '_> {
         scope: &RecordScope,
         locals: &Locals,
         nesting: usize,
-    ) -> Result<Selection, Error> {
-        let mut value = |expression| {
-            self.evaluate(line, expression, locals, nesting)
-                .and_then(|value| number(line, &value))
+    ) -> Execution<Selection> {
+        let mut value = |expression| -> Execution<i64> {
+            let value = self.evaluate(line, expression, locals, nesting)?;
+            Ok(number(line, &value)?)
         };
         let range = match &scope.range {
             ScopeRange::Default if scope.stop.is_some() => Range::Rest,
@@ -198,8 +198,8 @@ impl Runtime<'_, '_, '_> {
         selection: &mut Selection,
         resume: bool,
         nesting: usize,
-        mut visit: impl FnMut(&mut Self, usize) -> Result<bool, Error>,
-    ) -> Result<bool, Error> {
+        mut visit: impl FnMut(&mut Self, usize) -> Execution<bool>,
+    ) -> Execution<bool> {
         let area = self.areas.active(line)?;
         let filter = area.filter.as_ref().map(|filter| filter.condition.clone());
         let record_count = area.table.records.len();
@@ -267,7 +267,7 @@ impl Runtime<'_, '_, '_> {
         scope: Option<&RecordScope>,
         locals: &Locals,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         let mut selection = if let Some(scope) = scope {
             self.selection(line, scope, locals, nesting)?
         } else if let Some(selection) = self.areas.active(line)?.locate.clone() {
@@ -288,14 +288,11 @@ impl Runtime<'_, '_, '_> {
         line: usize,
         args: &[Value],
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         arity(line, args, 1, 6)?;
         self.areas.check_mutation(line)?;
         if self.areas.evaluating_dbeval || self.areas.preview.is_some() {
-            return Err(Error::new(
-                line,
-                "DBEVAL cannot enter an active record scope",
-            ));
+            return Err(Error::new(line, "DBEVAL cannot enter an active record scope").into());
         }
         let action = block_id(line, &args[0])?;
         let optional = |at| args.get(at).filter(|value| !matches!(value, Value::Nil));
@@ -339,7 +336,7 @@ impl Runtime<'_, '_, '_> {
         command: &DatabaseCommand,
         locals: &mut Locals,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         match command {
             DatabaseCommand::Locate(scope) => self.locate(line, scope.as_ref(), locals, nesting),
             DatabaseCommand::Count { target, scope } => {
@@ -428,6 +425,7 @@ impl Runtime<'_, '_, '_> {
                 }
                 area.save(line, updated)?;
                 area.locate = None;
+                area.locks.unlock_record(None);
                 self.filtered_edge(line, false, nesting)?;
                 self.sync_relations(line, nesting)
             }
@@ -466,7 +464,7 @@ impl Runtime<'_, '_, '_> {
         value: &Expression,
         locals: &Locals,
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         self.in_record_scope(|runtime| runtime.evaluate(line, value, locals, nesting))
     }
 }

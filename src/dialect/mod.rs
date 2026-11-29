@@ -69,6 +69,11 @@ pub(crate) enum Command {
     Print(bool, Vec<Expression>),
     If(Expression, Vec<Statement>, Vec<Statement>),
     While(Expression, Vec<Statement>),
+    Sequence {
+        body: Vec<Statement>,
+        recover: Option<Recovery>,
+    },
+    Break(Option<Expression>),
     Exit,
     Loop,
     Screen(Box<ScreenCommand>),
@@ -138,6 +143,13 @@ pub(crate) struct Statement {
     pub command: Command,
 }
 
+#[derive(Debug)]
+pub(crate) struct Recovery {
+    pub line: usize,
+    pub target: Option<String>,
+    pub body: Vec<Statement>,
+}
+
 pub(crate) enum Entry {
     Inline(Vec<Statement>),
     Main,
@@ -184,6 +196,9 @@ pub(crate) fn parse(source: &preprocessor::Expanded) -> Result<Program, Error> {
     let mut procedures = HashMap::new();
     while let Some((line, tokens)) = lines.get(position) {
         if !declaration(tokens) {
+            if sequence_boundary(tokens) {
+                return Err(Error::new(*line, "unexpected RECOVER or END"));
+            }
             return Err(Error::new(*line, "unexpected ELSE or ENDIF"));
         }
         let (name, parameters) = procedure_header(tokens, *line)?;
@@ -209,7 +224,7 @@ fn routine_body(
     position: &mut usize,
     parameters: &[String],
 ) -> Result<Vec<Statement>, Error> {
-    let body = block(lines, position, 0, None)?;
+    let body = block(lines, position, 0, BlockContext::default())?;
     let mut names: HashSet<_> = parameters.iter().map(String::as_str).collect();
     for statement in &body {
         let Command::Local(declarations) = &statement.command else {
@@ -273,18 +288,48 @@ fn declaration(tokens: &[Token<'_>]) -> bool {
     leading(tokens, "PROCEDURE") || leading(tokens, "FUNCTION")
 }
 
+fn keyword_statement(tokens: &[Token<'_>], word: &str) -> bool {
+    leading(tokens, word)
+        && !matches!(
+            tokens.get(1),
+            Some(Token::Assign | Token::Open | Token::Bracket | Token::Arrow | Token::Colon)
+        )
+}
+
+fn sequence_boundary(tokens: &[Token<'_>]) -> bool {
+    keyword_statement(tokens, "RECOVER") || keyword_statement(tokens, "END")
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlockContext {
+    loop_block: Option<(&'static str, usize)>,
+    sequence_depth: usize,
+}
+
+impl BlockContext {
+    fn in_loop(self, end: &'static str) -> Self {
+        Self {
+            loop_block: Some((end, self.sequence_depth)),
+            ..self
+        }
+    }
+}
+
 fn block(
     lines: &[(usize, Vec<Token<'_>>)],
     position: &mut usize,
     depth: usize,
-    loop_end: Option<&str>,
+    context: BlockContext,
 ) -> Result<Vec<Statement>, Error> {
     let mut statements = Vec::new();
     while let Some((line, tokens)) = lines.get(*position) {
         if leading(tokens, "ELSE")
             || leading(tokens, "ENDIF")
-            || (loop_end.is_some_and(|word| leading(tokens, word))
+            || (context
+                .loop_block
+                .is_some_and(|(word, _)| leading(tokens, word))
                 && !matches!(tokens.get(1), Some(Token::Assign | Token::Open)))
+            || sequence_boundary(tokens)
             || declaration(tokens)
         {
             break;
@@ -301,9 +346,9 @@ fn block(
             }
             let condition = cursor.expression(0, 0)?;
             cursor.finish()?;
-            let yes = block(lines, position, depth + 1, loop_end)?;
+            let yes = block(lines, position, depth + 1, context)?;
             let no = if consume(lines, position, "ELSE")? {
-                block(lines, position, depth + 1, loop_end)?
+                block(lines, position, depth + 1, context)?
             } else {
                 Vec::new()
             };
@@ -322,7 +367,7 @@ fn block(
             cursor.position += 1;
             let condition = cursor.expression(0, 0)?;
             cursor.finish()?;
-            let body = block(lines, position, depth + 1, Some("ENDDO"))?;
+            let body = block(lines, position, depth + 1, context.in_loop("ENDDO"))?;
             if !consume(lines, position, "ENDDO")? {
                 return Err(Error::new(*line, "DO WHILE requires ENDDO"));
             }
@@ -338,7 +383,7 @@ fn block(
             let end = cursor.expression(0, 0)?;
             let step = cursor.optional_clause("STEP")?;
             cursor.finish()?;
-            let body = block(lines, position, depth + 1, Some("NEXT"))?;
+            let body = block(lines, position, depth + 1, context.in_loop("NEXT"))?;
             let Some((next_line, next)) = lines
                 .get(*position)
                 .filter(|(_, tokens)| leading(tokens, "NEXT"))
@@ -358,9 +403,26 @@ fn block(
                 step,
                 body,
             }
+        } else if leading(tokens, "BEGIN") && cursor.take_word("SEQUENCE") {
+            if depth == MAX_NESTING {
+                return Err(Error::new(*line, "statement nesting limit exceeded"));
+            }
+            cursor.finish()?;
+            sequence(lines, position, depth, context, *line)?
+        } else if keyword_statement(tokens, "BREAK") {
+            let value = (tokens.len() > 1)
+                .then(|| cursor.expression(0, 0))
+                .transpose()?;
+            Command::Break(value)
         } else if tokens.len() == 1 && (leading(tokens, "EXIT") || leading(tokens, "LOOP")) {
-            if loop_end.is_none() {
+            let Some((_, loop_sequence_depth)) = context.loop_block else {
                 return Err(Error::new(*line, "EXIT and LOOP require DO WHILE"));
+            };
+            if loop_sequence_depth != context.sequence_depth {
+                return Err(Error::new(
+                    *line,
+                    "EXIT and LOOP cannot leave a BEGIN SEQUENCE body",
+                ));
             }
             if leading(tokens, "EXIT") {
                 Command::Exit
@@ -411,6 +473,12 @@ fn block(
             }
             Command::Local(locals)
         } else if leading(tokens, "RETURN") {
+            if context.sequence_depth != 0 {
+                return Err(Error::new(
+                    *line,
+                    "RETURN cannot leave a BEGIN SEQUENCE body",
+                ));
+            }
             let value = (cursor.position < tokens.len())
                 .then(|| cursor.expression(0, 0))
                 .transpose()?;
@@ -463,6 +531,65 @@ fn block(
         });
     }
     Ok(statements)
+}
+
+fn sequence(
+    lines: &[(usize, Vec<Token<'_>>)],
+    position: &mut usize,
+    depth: usize,
+    context: BlockContext,
+    start_line: usize,
+) -> Result<Command, Error> {
+    let body = block(
+        lines,
+        position,
+        depth + 1,
+        BlockContext {
+            sequence_depth: context.sequence_depth + 1,
+            ..context
+        },
+    )?;
+    let recover = if let Some((line, tokens)) = lines
+        .get(*position)
+        .filter(|(_, tokens)| keyword_statement(tokens, "RECOVER"))
+    {
+        let mut cursor = Cursor {
+            line: *line,
+            tokens,
+            position: 1,
+        };
+        let target = cursor
+            .take_word("USING")
+            .then(|| cursor.name())
+            .transpose()?;
+        cursor.finish()?;
+        *position += 1;
+        Some(Recovery {
+            line: *line,
+            target,
+            body: block(lines, position, depth + 1, context)?,
+        })
+    } else {
+        None
+    };
+    let Some((line, tokens)) = lines
+        .get(*position)
+        .filter(|(_, tokens)| leading(tokens, "END"))
+    else {
+        return Err(Error::new(
+            start_line,
+            "BEGIN SEQUENCE requires END [SEQUENCE]",
+        ));
+    };
+    let mut cursor = Cursor {
+        line: *line,
+        tokens,
+        position: 1,
+    };
+    cursor.take_word("SEQUENCE");
+    cursor.finish()?;
+    *position += 1;
+    Ok(Command::Sequence { body, recover })
 }
 
 fn inline_if(tokens: &[Token<'_>]) -> bool {

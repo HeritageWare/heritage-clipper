@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::date::{Date, DateSettings};
+use super::errors::{Execution, Fault, default_error};
 use super::stdlib;
 use super::{Locals, Runtime, Value, number, text};
 use crate::Error;
@@ -12,10 +13,13 @@ pub(super) const MAX_ARRAY_SLOTS: usize = 262_144;
 const MAX_CAPTURED_SLOTS: usize = 262_144;
 
 #[derive(Clone)]
-pub(super) struct Codeblock {
-    pub parameters: Vec<String>,
-    pub expression: Rc<Expression>,
-    pub locals: Locals,
+pub(super) enum Codeblock {
+    DefaultErrorHandler,
+    Expression {
+        parameters: Vec<String>,
+        expression: Rc<Expression>,
+        locals: Locals,
+    },
 }
 
 pub(super) fn extension(name: &str) -> bool {
@@ -27,6 +31,8 @@ pub(super) fn extension(name: &str) -> bool {
             | "ADEL"
             | "ASIZE"
             | "EVAL"
+            | "BREAK"
+            | "ERRORBLOCK"
             | "ACHOICE"
             | "ALERT"
             | "DBEDIT"
@@ -80,19 +86,27 @@ impl Runtime<'_, '_, '_> {
         name: &str,
         args: &[Value],
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         match name {
             "ARRAY" => {
                 arity(line, args, 1, 1)?;
-                self.new_array(line, vec![Value::Nil; array_size(line, &args[0])?])
+                Ok(self.new_array(line, vec![Value::Nil; array_size(line, &args[0])?])?)
             }
-            "AADD" | "ALEN" | "ADEL" | "ASIZE" => self.array_function(line, name, args),
+            "AADD" | "ALEN" | "ADEL" | "ASIZE" => Ok(self.array_function(line, name, args)?),
             "EVAL" => {
                 arity(line, args, 1, 64)?;
                 let id = block_id(line, &args[0])?;
                 self.evaluate_block(line, id, &args[1..], nesting)
             }
-            "ACHOICE" => self.achoice(line, args, nesting),
+            "BREAK" => {
+                arity(line, args, 0, 1)?;
+                Err(Fault::break_with(
+                    line,
+                    args.first().cloned().unwrap_or(Value::Nil),
+                ))
+            }
+            "ERRORBLOCK" => Ok(self.error_block(line, args)?),
+            "ACHOICE" => Ok(self.achoice(line, args, nesting)?),
             "ALERT" => {
                 arity(line, args, 1, 3)?;
                 let message = text(line, &args[0])?;
@@ -131,14 +145,14 @@ impl Runtime<'_, '_, '_> {
                 Ok(Value::Integer(choice))
             }
             "DBEDIT" => self.dbedit(line, args, nesting),
-            "MEMOEDIT" => self.memoedit(line, args),
+            "MEMOEDIT" => Ok(self.memoedit(line, args)?),
             "DBEVAL" => self.dbeval(line, args, nesting),
             "DBCREATE" | "DBSTRUCT" | "FCOUNT" | "FIELDNAME" | "FIELDGET" | "FIELDPUT" => {
-                self.schema_function(line, name, args)
+                Ok(self.schema_function(line, name, args)?)
             }
-            "TBROWSEDB" | "TBCOLUMNNE" => self.new_control(line, name, args),
+            "TBROWSEDB" | "TBCOLUMNNE" => Ok(self.new_control(line, name, args)?),
             "STOD" | "DTOS" | "CTOD" | "DTOC" | "YEAR" | "MONTH" | "DAY" | "DOW" => {
-                date_function(line, name, args, self.dates)
+                Ok(date_function(line, name, args, self.dates)?)
             }
             "DATE" => {
                 arity(line, args, 0, 0)?;
@@ -158,7 +172,7 @@ impl Runtime<'_, '_, '_> {
             _ if stdlib::arity_range(name).is_some() => {
                 self.standard_function(line, name, args, nesting)
             }
-            _ => self.areas.function(line, name, args),
+            _ => Ok(self.areas.function(line, name, args)?),
         }
     }
 
@@ -174,7 +188,7 @@ impl Runtime<'_, '_, '_> {
         }
         self.captured_slots += locals.len();
         let id = self.codeblocks.len();
-        self.codeblocks.push(Codeblock {
+        self.codeblocks.push(Codeblock::Expression {
             parameters: parameters.to_vec(),
             expression: Rc::clone(expression),
             locals: locals.clone(),
@@ -188,12 +202,15 @@ impl Runtime<'_, '_, '_> {
         id: usize,
         args: &[Value],
         nesting: usize,
-    ) -> Result<Value, Error> {
-        let Codeblock {
+    ) -> Execution<Value> {
+        let Codeblock::Expression {
             parameters,
             expression,
             mut locals,
-        } = self.codeblocks[id].clone();
+        } = self.codeblocks[id].clone()
+        else {
+            return Err(default_error(line, args));
+        };
         for (index, parameter) in parameters.into_iter().enumerate() {
             let value = args.get(index).cloned().unwrap_or(Value::Nil);
             locals.insert(parameter, Rc::new(RefCell::new(value)));
@@ -270,7 +287,7 @@ impl Runtime<'_, '_, '_> {
         value: Value,
         locals: &Locals,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         match target {
             Expression::Variable(name) => {
                 if let Some(slot) = locals.get(name) {
@@ -278,7 +295,7 @@ impl Runtime<'_, '_, '_> {
                 } else if self.areas.field(line, None, name)?.is_some() {
                     self.areas.replace(line, None, name, &value)?;
                 } else {
-                    return Err(Error::new(line, format!("undeclared local {name}")));
+                    return Err(Error::new(line, format!("undeclared local {name}")).into());
                 }
             }
             Expression::Field(alias, name) => {

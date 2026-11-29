@@ -4,7 +4,7 @@ use heritage_dos_console::{COLS, KeyCode, ROWS};
 
 use super::console::{Position, Rectangle};
 use super::language::{arity, array_id, block_id};
-use super::{Runtime, Value, display, number, step, text};
+use super::{Execution, Runtime, Value, display, number, step, text};
 use crate::Error;
 
 mod memo;
@@ -180,16 +180,18 @@ impl Runtime<'_, '_, '_> {
         name: &str,
         args: Option<&[Value]>,
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         let Value::Browse(id) = *object else {
-            return Err(Error::new(line, "expected a TBrowse object"));
+            return Err(Error::new(line, "expected a TBrowse object").into());
         };
         let browse = &mut self.browses[id];
         let Some(args) = args else {
             return Ok(Value::Logical(match name {
                 "HITTOP" => browse.hit_top,
                 "HITBOTTOM" => browse.hit_bottom,
-                _ => return Err(Error::new(line, format!("unknown TBrowse property {name}"))),
+                _ => {
+                    return Err(Error::new(line, format!("unknown TBrowse property {name}")).into());
+                }
             }));
         };
         let count = usize::from(name == "ADDCOLUMN");
@@ -197,10 +199,10 @@ impl Runtime<'_, '_, '_> {
         match name {
             "ADDCOLUMN" => {
                 let Value::Column(column) = args[0] else {
-                    return Err(Error::new(line, "expected a TBColumn object"));
+                    return Err(Error::new(line, "expected a TBColumn object").into());
                 };
                 if browse.columns.len() == COLS {
-                    return Err(Error::new(line, "TBrowse column limit exceeded"));
+                    return Err(Error::new(line, "TBrowse column limit exceeded").into());
                 }
                 browse.columns.push(column);
                 Ok(object.clone())
@@ -239,11 +241,11 @@ impl Runtime<'_, '_, '_> {
                 self.sync_relations(line, nesting)?;
                 Ok(object.clone())
             }
-            _ => Err(Error::new(line, format!("unknown TBrowse method {name}"))),
+            _ => Err(Error::new(line, format!("unknown TBrowse method {name}")).into()),
         }
     }
 
-    fn render_browse(&mut self, line: usize, id: usize, nesting: usize) -> Result<(), Error> {
+    fn render_browse(&mut self, line: usize, id: usize, nesting: usize) -> Execution<()> {
         self.areas.check_mutation(line)?;
         self.output.console(line)?;
         let area = self.areas.current;
@@ -272,7 +274,7 @@ impl Runtime<'_, '_, '_> {
             .iter()
             .map(|(heading, _)| heading.len().max(1).min(rectangle.width()))
             .collect();
-        let result = (|| {
+        let result: Execution<()> = (|| {
             for &record in rows.iter().skip(first).take(height) {
                 let mut values = Vec::new();
                 for (index, (_, block)) in columns.iter().enumerate() {
@@ -291,7 +293,10 @@ impl Runtime<'_, '_, '_> {
             Ok(())
         })();
         self.areas.current = area;
-        let restore = self.areas.restore_position(line, position);
+        let restore = self
+            .areas
+            .restore_position(line, position)
+            .map_err(Into::into);
         result.and(restore)?;
         let console = self.output.console(line)?;
         let width = rectangle.width();
@@ -317,7 +322,7 @@ impl Runtime<'_, '_, '_> {
             rectangle.start.row + 2 + cursor.map_or(0, |cursor| cursor - first),
             rectangle.start.col,
         );
-        console.present(line)
+        Ok(console.present(line)?)
     }
 
     pub(super) fn dbedit(
@@ -325,7 +330,7 @@ impl Runtime<'_, '_, '_> {
         line: usize,
         args: &[Value],
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         arity(line, args, 4, 5)?;
         let rectangle = control_rectangle(line, args, 3)?;
         self.output.console(line)?;
@@ -337,7 +342,7 @@ impl Runtime<'_, '_, '_> {
                 let id = array_id(line, value)?;
                 let names = &self.arrays[id];
                 if names.is_empty() || names.len() > COLS {
-                    return Err(Error::new(line, "DBEDIT requires 1 to 80 selected columns"));
+                    return Err(Error::new(line, "DBEDIT requires 1 to 80 selected columns").into());
                 }
                 names
                     .iter()

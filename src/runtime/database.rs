@@ -9,16 +9,18 @@ use crate::Error;
 use crate::dialect::{DatabaseCommand, Expression, FieldTarget, Navigation};
 
 use super::language::arity;
-use super::{Locals, Runtime, Value, number};
+use super::{Execution, Locals, Runtime, Value, number};
 
 mod bulk;
 mod functions;
 mod index;
+mod locking;
 mod schema;
 mod storage;
 
 pub(super) use functions::DatabaseFunction;
 use index::Index;
+use locking::Locks;
 use storage::{Table, with_extension};
 
 const MAX_AREAS: usize = 32;
@@ -30,6 +32,7 @@ pub(super) struct WorkAreas {
     pub(super) current: usize,
     hide_deleted: bool,
     soft_seek: bool,
+    net_error: bool,
     preview: Option<(usize, Table)>,
     evaluating_relation: bool,
     evaluating_scope: bool,
@@ -48,6 +51,7 @@ struct Area {
     relation: Option<Relation>,
     filter: Option<Filter>,
     locate: Option<bulk::Selection>,
+    locks: Locks,
 }
 
 #[derive(Clone)]
@@ -102,6 +106,7 @@ impl WorkAreas {
             current: 0,
             hide_deleted: false,
             soft_seek: false,
+            net_error: false,
             preview: None,
             evaluating_relation: false,
             evaluating_scope: false,
@@ -163,6 +168,7 @@ impl WorkAreas {
             relation: None,
             filter: None,
             locate: None,
+            locks: Locks::default(),
         };
         opened.edge(false, self.hide_deleted);
         self.close(area);
@@ -734,7 +740,7 @@ impl Area {
 }
 
 impl Runtime<'_, '_, '_> {
-    pub(super) fn sync_relations(&mut self, line: usize, nesting: usize) -> Result<(), Error> {
+    pub(super) fn sync_relations(&mut self, line: usize, nesting: usize) -> Execution<()> {
         let selected = self.areas.current;
         let mut parent = selected;
         while let Some((at_eof, relation)) = self.areas.areas[parent]
@@ -794,12 +800,14 @@ impl Runtime<'_, '_, '_> {
         command: &DatabaseCommand,
         locals: &mut Locals,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         self.check_database_command(
             line,
             !matches!(
                 command,
-                DatabaseCommand::Replace(_) | DatabaseCommand::MarkDeleted(_)
+                DatabaseCommand::Replace(_)
+                    | DatabaseCommand::MarkDeleted(_)
+                    | DatabaseCommand::Unlock(_)
             ),
         )?;
         match command {
@@ -846,9 +854,9 @@ impl Runtime<'_, '_, '_> {
                     Navigation::Skip(delta) => {
                         let delta = delta
                             .as_ref()
-                            .map(|value| {
-                                self.evaluate(line, value, locals, nesting)
-                                    .and_then(|value| number(line, &value))
+                            .map(|value| -> Execution<i64> {
+                                let value = self.evaluate(line, value, locals, nesting)?;
+                                Ok(number(line, &value)?)
                             })
                             .transpose()?
                             .unwrap_or(1);
@@ -861,6 +869,7 @@ impl Runtime<'_, '_, '_> {
                 self.areas.append(line)?;
                 self.sync_relations(line, nesting)?;
             }
+            DatabaseCommand::Unlock(all) => self.areas.unlock(*all),
             DatabaseCommand::Replace(fields) => {
                 self.replace_fields(line, fields, locals, nesting)?
             }
@@ -901,14 +910,11 @@ impl Runtime<'_, '_, '_> {
         fields: &[(FieldTarget, Expression)],
         locals: &Locals,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         let target = self.areas.target(line, fields[0].0.alias.as_deref())?;
         for (field, _) in &fields[1..] {
             if self.areas.target(line, field.alias.as_deref())? != target {
-                return Err(Error::new(
-                    line,
-                    "REPLACE requires fields from one work area",
-                ));
+                return Err(Error::new(line, "REPLACE requires fields from one work area").into());
             }
         }
         let area = self.areas.areas[target]
@@ -918,7 +924,7 @@ impl Runtime<'_, '_, '_> {
             return Ok(());
         };
         self.areas.preview = Some((target, area.table.clone()));
-        let result = (|| {
+        let result: Execution<()> = (|| {
             for (field, expression) in fields {
                 let value = self.evaluate(line, expression, locals, nesting)?;
                 let (_, table) = self.areas.preview.as_mut().unwrap();
@@ -928,6 +934,9 @@ impl Runtime<'_, '_, '_> {
         })();
         let (_, table) = self.areas.preview.take().unwrap();
         result?;
-        self.areas.areas[target].as_mut().unwrap().save(line, table)
+        Ok(self.areas.areas[target]
+            .as_mut()
+            .unwrap()
+            .save(line, table)?)
     }
 }

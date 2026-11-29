@@ -4,7 +4,7 @@ use std::rc::Rc;
 use heritage_dos_console::{CodePage, decode_byte, encode_char};
 
 use super::super::language::block_id;
-use super::super::{logical, text};
+use super::super::{Execution, logical, text};
 use super::{Condition, Error, Filter, OpenMode, Runtime, Value, number};
 
 #[derive(Clone, Copy)]
@@ -26,6 +26,14 @@ pub(in crate::runtime) enum DatabaseFunction {
     FilterText,
     SetFocus,
     SetOrder,
+    RecordLock,
+    DbRecordLock,
+    FileLock,
+    Unlock,
+    UnlockAll,
+    UnlockRecord,
+    RecordLocks,
+    NetError,
 }
 
 impl DatabaseFunction {
@@ -49,6 +57,14 @@ impl DatabaseFunction {
             "DBFILTER" => Self::FilterText,
             "ORDSETFOCU" => Self::SetFocus,
             "DBSETORDER" => Self::SetOrder,
+            "RLOCK" => Self::RecordLock,
+            "DBRLOCK" => Self::DbRecordLock,
+            "FLOCK" => Self::FileLock,
+            "DBUNLOCK" => Self::Unlock,
+            "DBUNLOCKAL" => Self::UnlockAll,
+            "DBRUNLOCK" => Self::UnlockRecord,
+            "DBRLOCKLIS" => Self::RecordLocks,
+            "NETERR" => Self::NetError,
             _ => return None,
         })
     }
@@ -58,7 +74,11 @@ impl DatabaseFunction {
             Self::UseArea => 3..=6,
             Self::SelectArea | Self::GoTo | Self::SetOrder => 1..=1,
             Self::SetFilter | Self::Seek => 1..=2,
-            Self::Skip | Self::SetFocus => 0..=1,
+            Self::Skip
+            | Self::SetFocus
+            | Self::DbRecordLock
+            | Self::UnlockRecord
+            | Self::NetError => 0..=1,
             _ => 0..=0,
         }
     }
@@ -71,18 +91,31 @@ impl Runtime<'_, '_, '_> {
         function: DatabaseFunction,
         args: &[Value],
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         use DatabaseFunction::*;
 
         if !function.arity().contains(&args.len()) {
-            return Err(Error::new(line, "incorrect number of function arguments"));
+            return Err(Error::new(line, "incorrect number of function arguments").into());
         }
         let optional = |index| args.get(index).filter(|value| !matches!(value, Value::Nil));
 
-        let query =
-            matches!(function, FilterText) || matches!(function, SetFocus) && optional(0).is_none();
+        let query = matches!(function, FilterText | RecordLocks | NetError)
+            || matches!(function, SetFocus) && optional(0).is_none();
         if !query {
-            self.check_database_command(line, !matches!(function, Delete | Recall))?;
+            self.check_database_command(
+                line,
+                !matches!(
+                    function,
+                    Delete
+                        | Recall
+                        | RecordLock
+                        | DbRecordLock
+                        | FileLock
+                        | Unlock
+                        | UnlockAll
+                        | UnlockRecord
+                ),
+            )?;
         }
 
         match function {
@@ -129,7 +162,7 @@ impl Runtime<'_, '_, '_> {
             }
             ClearFilter => self.areas.active_mut(line)?.filter = None,
             SetOrder => self.areas.set_order(line, number(line, &args[0])?)?,
-            SetFocus => return self.order_focus(line, optional(0)),
+            SetFocus => return Ok(self.order_focus(line, optional(0))?),
             FilterText => {
                 let description = self.areas.areas[self.areas.current]
                     .as_ref()
@@ -139,6 +172,40 @@ impl Runtime<'_, '_, '_> {
                         |filter| filter.description.clone(),
                     );
                 return Ok(Value::Text(description));
+            }
+            RecordLock | DbRecordLock => {
+                let record = optional(0).map(|value| number(line, value)).transpose()?;
+                return Ok(Value::Logical(
+                    self.areas.active_mut(line)?.lock_record(record),
+                ));
+            }
+            FileLock => {
+                self.areas.active_mut(line)?.locks.lock_file();
+                return Ok(Value::Logical(true));
+            }
+            Unlock | UnlockAll => self.areas.unlock(matches!(function, UnlockAll)),
+            UnlockRecord => {
+                let record = optional(0).map(|value| number(line, value)).transpose()?;
+                self.areas.active_mut(line)?.locks.unlock_record(record);
+            }
+            RecordLocks => {
+                let records = self
+                    .areas
+                    .active(line)?
+                    .locks
+                    .records()
+                    .iter()
+                    .copied()
+                    .map(Value::Integer)
+                    .collect();
+                return Ok(self.new_array(line, records)?);
+            }
+            NetError => {
+                let previous = self.areas.net_error;
+                if let Some(value) = optional(0) {
+                    self.areas.net_error = logical(line, value)?;
+                }
+                return Ok(Value::Logical(previous));
             }
         }
         Ok(Value::Nil)

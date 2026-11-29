@@ -8,7 +8,8 @@ use std::rc::Rc;
 use super::date::DateSettings;
 use super::language::{arity, array_id, block_id};
 use super::{
-    Decimal, MAX_TEXT_BYTES, Runtime, Value, decimal, display, number, numeric, step, text,
+    Decimal, Execution, MAX_TEXT_BYTES, Runtime, Value, decimal, display, number, numeric, step,
+    text,
 };
 use crate::Error;
 
@@ -37,7 +38,7 @@ impl Runtime<'_, '_, '_> {
         name: &str,
         args: &[Value],
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         let (minimum, maximum) = arity_range(name).unwrap();
         arity(line, args, minimum, maximum)?;
         let value = match name {
@@ -49,9 +50,9 @@ impl Runtime<'_, '_, '_> {
                 Ok(Value::Integer(len as i64))
             }
             "ABS" | "INT" | "ROUND" | "MAX" | "MIN" | "MOD" | "SQRT" | "EXP" | "LOG" => {
-                math(line, name, args)
+                math(line, name, args).map_err(Into::into)
             }
-            "CDOW" | "CMONTH" => date_name(line, name, &args[0]),
+            "CDOW" | "CMONTH" => date_name(line, name, &args[0]).map_err(Into::into),
             "AEVAL" | "ASCAN" | "ASORT" | "ACOPY" | "AFILL" | "AINS" | "ACLONE" | "ATAIL" => {
                 self.array_library(line, name, args, nesting)
             }
@@ -64,7 +65,7 @@ impl Runtime<'_, '_, '_> {
                 Value::Date(_) => b'D',
                 Value::Block(_) => b'B',
                 Value::Array(_) => b'A',
-                Value::Browse(_) | Value::Column(_) => b'O',
+                Value::Browse(_) | Value::Column(_) | Value::Error(_) => b'O',
             }])),
             "FILE" | "MEMOREAD" | "MEMOWRIT" => {
                 let path = self.areas.file_path(text(line, &args[0])?);
@@ -99,9 +100,9 @@ impl Runtime<'_, '_, '_> {
                     }
                 }
             }
-            "MEMOLINE" | "MLCOUNT" => memo_text(line, name, args),
-            "PADL" | "PADC" => pad(line, name, args, self.dates),
-            _ => string(line, name, args),
+            "MEMOLINE" | "MLCOUNT" => memo_text(line, name, args).map_err(Into::into),
+            "PADL" | "PADC" => pad(line, name, args, self.dates).map_err(Into::into),
+            _ => string(line, name, args).map_err(Into::into),
         }?;
         if let Value::Text(bytes) = &value {
             self.remaining_concat = self
@@ -118,7 +119,7 @@ impl Runtime<'_, '_, '_> {
         name: &str,
         args: &[Value],
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         let id = array_id(line, &args[0])?;
         let len = self.arrays[id].len();
         let array = || Ok(args[0].clone());
@@ -132,7 +133,7 @@ impl Runtime<'_, '_, '_> {
                 }
                 array()
             }
-            "ACLONE" => self.clone_array(line, id),
+            "ACLONE" => Ok(self.clone_array(line, id)?),
             "ACOPY" => {
                 let target = array_id(line, &args[1])?;
                 let (start, end) = array_range(line, args, len, 2)?;
@@ -163,7 +164,8 @@ impl Runtime<'_, '_, '_> {
                             return Err(Error::new(
                                 line,
                                 "ASORT requires a logical comparison result",
-                            ));
+                            )
+                            .into());
                         };
                         Ok(before)
                     })?;
@@ -173,7 +175,7 @@ impl Runtime<'_, '_, '_> {
                 if let Some(target) = self.arrays[id].get_mut(start..end) {
                     target.clone_from_slice(&items);
                 } else {
-                    return Err(Error::new(line, "ASORT array resized during comparison"));
+                    return Err(Error::new(line, "ASORT array resized during comparison").into());
                 }
                 array()
             }
@@ -258,7 +260,11 @@ impl Runtime<'_, '_, '_> {
 
 fn array_compare(left: &Value, right: &Value) -> Ordering {
     let rank = |value: &Value| match value {
-        Value::Array(_) | Value::Block(_) | Value::Browse(_) | Value::Column(_) => 0,
+        Value::Array(_)
+        | Value::Block(_)
+        | Value::Browse(_)
+        | Value::Column(_)
+        | Value::Error(_) => 0,
         Value::Text(_) | Value::Memo(_) => 1,
         Value::Logical(_) => 2,
         Value::Date(_) => 3,
@@ -279,8 +285,8 @@ fn array_compare(left: &Value, right: &Value) -> Ordering {
 fn sort_by(
     items: &mut [Value],
     buffer: &mut [Value],
-    before: &mut impl FnMut(&Value, &Value) -> Result<bool, Error>,
-) -> Result<(), Error> {
+    before: &mut impl FnMut(&Value, &Value) -> Execution<bool>,
+) -> Execution<()> {
     if items.len() < 2 {
         return Ok(());
     }

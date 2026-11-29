@@ -19,6 +19,7 @@ mod date;
 pub(crate) use date::DateFormat;
 mod database;
 mod debugger;
+mod errors;
 mod file_io;
 mod language;
 mod value;
@@ -33,6 +34,7 @@ use controls::{Browse, Column};
 use database::{DatabaseFunction, WorkAreas};
 use date::DateSettings;
 use debugger::Debugger;
+use errors::{DEFAULT_ERROR_HANDLER, Execution, Fault};
 use file_io::{FileFunction, Files};
 use language::Codeblock;
 
@@ -81,8 +83,10 @@ fn execute(
         active_expressions: 0,
         arrays: Vec::new(),
         array_slots: 0,
-        codeblocks: Vec::new(),
+        codeblocks: vec![Codeblock::DefaultErrorHandler],
         captured_slots: 0,
+        error_handler: DEFAULT_ERROR_HANDLER,
+        handling_error: false,
         browses: Vec::new(),
         columns: Vec::new(),
         areas: WorkAreas::new(directory),
@@ -100,7 +104,7 @@ fn execute(
     if runtime.debugger.is_some_and(|debugger| debugger.quit) {
         Ok(())
     } else {
-        result
+        result.map_err(Fault::diagnostic)
     }
 }
 
@@ -139,6 +143,8 @@ struct Runtime<'program, 'output, 'backend> {
     array_slots: usize,
     codeblocks: Vec<Codeblock>,
     captured_slots: usize,
+    error_handler: usize,
+    handling_error: bool,
     browses: Vec<Browse>,
     columns: Vec<Column>,
     areas: WorkAreas,
@@ -154,7 +160,7 @@ impl Runtime<'_, '_, '_> {
         procedure: &Procedure,
         arguments: Vec<Slot>,
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         let arguments = arguments
             .into_iter()
             .chain(std::iter::repeat_with(|| Rc::new(RefCell::new(Value::Nil))));
@@ -177,7 +183,7 @@ impl Runtime<'_, '_, '_> {
         arguments: &[Argument],
         locals: &Locals,
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         let procedure = self.procedures.get(name);
         let builtin = Builtin::named(name);
         let database = DatabaseFunction::named(name);
@@ -188,16 +194,16 @@ impl Runtime<'_, '_, '_> {
             && file.is_none()
             && !language::extension(name)
         {
-            return Err(Error::new(line, format!("unknown procedure {name}")));
+            return Err(Error::new(line, format!("unknown procedure {name}")).into());
         }
         if procedure.is_none() && matches!(name, "IIF" | "IF") {
             let [condition, yes, no] = arguments else {
-                return Err(Error::new(line, "incorrect number of function arguments"));
+                return Err(Error::new(line, "incorrect number of function arguments").into());
             };
             let Value::Logical(condition) =
                 self.argument_value(line, condition, locals, nesting)?
             else {
-                return Err(Error::new(line, "expected a logical value"));
+                return Err(Error::new(line, "expected a logical value").into());
             };
             return self.argument_value(line, if condition { yes } else { no }, locals, nesting);
         }
@@ -213,7 +219,7 @@ impl Runtime<'_, '_, '_> {
                     } else if let Some(value) = self.areas.field(line, None, name)? {
                         Rc::new(RefCell::new(value))
                     } else {
-                        return Err(Error::new(line, format!("undeclared local {name}")));
+                        return Err(Error::new(line, format!("undeclared local {name}")).into());
                     }
                 }
                 Argument::Omitted => Rc::new(RefCell::new(Value::Nil)),
@@ -232,7 +238,9 @@ impl Runtime<'_, '_, '_> {
         } else {
             let values: Vec<_> = slots.iter().map(|slot| slot.borrow().clone()).collect();
             if let Some(builtin) = builtin {
-                builtin.execute(line, &values, &mut self.output, self.dates)
+                builtin
+                    .execute(line, &values, &mut self.output, self.dates)
+                    .map_err(Fault::from)
             } else if let Some(database) = database {
                 self.database_function(line, database, &values, nesting)
             } else if let Some(file) = file {
@@ -241,6 +249,7 @@ impl Runtime<'_, '_, '_> {
                     _ => None,
                 };
                 self.file_function(line, file, &values, buffer)
+                    .map_err(Fault::from)
             } else if name == "ALTD" {
                 language::arity(line, &values, 0, 0)?;
                 if self.debugger.as_ref().is_some_and(Debugger::stops_at_altd) {
@@ -259,7 +268,7 @@ impl Runtime<'_, '_, '_> {
         argument: &Argument,
         locals: &Locals,
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         match argument {
             Argument::Value(expression) => self.evaluate(line, expression, locals, nesting),
             Argument::Reference(name) => {
@@ -298,132 +307,177 @@ impl Runtime<'_, '_, '_> {
         program: &[Statement],
         locals: &mut Locals,
         nesting: usize,
-    ) -> Result<Flow, Error> {
+    ) -> Execution<Flow> {
         for statement in program {
             let line = statement.line;
             if nesting >= MAX_EXECUTION_NESTING {
-                return Err(Error::new(line, "execution nesting limit exceeded"));
+                return Err(Error::new(line, "execution nesting limit exceeded").into());
             }
             step(line, &mut self.remaining_steps)?;
             self.debug_statement(line, locals)?;
-            match &statement.command {
-                Command::Local(declarations) => {
-                    for (name, initial) in declarations {
-                        let value = initial
-                            .as_ref()
-                            .map(|expression| self.evaluate(line, expression, locals, nesting))
-                            .transpose()?
-                            .unwrap_or(Value::Nil);
-                        locals.insert(name.clone(), Rc::new(RefCell::new(value)));
-                    }
-                }
-                Command::Assign(name, expression) => {
-                    let value = self.evaluate(line, expression, locals, nesting)?;
-                    self.assign(line, name, value, locals, nesting)?;
-                }
-                Command::Evaluate(expression) => {
-                    self.evaluate(line, expression, locals, nesting)?;
-                }
-                Command::Database(command) => self.database(line, command, locals, nesting)?,
-                Command::DateFormat(format) => self.dates.format = *format,
-                Command::Century(enabled) => self.dates.century = *enabled,
-                Command::Exact(enabled) => self.exact = *enabled,
-                Command::For {
-                    name,
-                    start,
-                    end,
-                    step: increment,
-                    body,
-                } => {
-                    let start = self.evaluate(line, start, locals, nesting)?;
-                    let end = self.evaluate(line, end, locals, nesting)?;
-                    let increment = increment
+            let flow = self
+                .statement(line, &statement.command, locals, nesting)
+                .map_err(|fault| self.handle_fault(fault, nesting))?;
+            if !matches!(flow, Flow::Continue) {
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn statement(
+        &mut self,
+        line: usize,
+        command: &Command,
+        locals: &mut Locals,
+        nesting: usize,
+    ) -> Execution<Flow> {
+        match command {
+            Command::Local(declarations) => {
+                for (name, initial) in declarations {
+                    let value = initial
                         .as_ref()
-                        .map(|expr| self.evaluate(line, expr, locals, nesting))
-                        .transpose()?
-                        .unwrap_or(Value::Integer(1));
-                    let end = numeric(line, &end)?;
-                    let descending = numeric(line, &increment)? < 0.into();
-                    if numeric(line, &increment)? == 0.into() {
-                        return Err(Error::new(line, "FOR requires a nonzero STEP"));
-                    }
-                    numeric(line, &start)?;
-                    let slot = locals
-                        .entry(name.clone())
-                        .or_insert_with(|| Rc::new(RefCell::new(Value::Nil)))
-                        .clone();
-                    *slot.borrow_mut() = start;
-                    loop {
-                        step(line, &mut self.remaining_steps)?;
-                        let current = numeric(line, &slot.borrow())?;
-                        if (!descending && current > end) || (descending && current < end) {
-                            break;
-                        }
-                        match self.block(body, locals, nesting + 1)? {
-                            Flow::Continue | Flow::Loop => {}
-                            Flow::Exit => break,
-                            flow @ Flow::Return(_) => return Ok(flow),
-                        }
-                        let next = numeric_binary(line, Binary::Add, &slot.borrow(), &increment)?;
-                        *slot.borrow_mut() = next;
-                        self.debug_statement(line, locals)?;
-                    }
-                }
-                Command::Print(newline, values) => {
-                    let values = values
-                        .iter()
                         .map(|expression| self.evaluate(line, expression, locals, nesting))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    if *newline {
-                        self.write(line, b"\r\n")?;
-                    }
-                    for (index, value) in values.into_iter().enumerate() {
-                        if index > 0 {
-                            self.write(line, b" ")?;
-                        }
-                        self.write(line, &display(&value, self.dates))?;
-                    }
+                        .transpose()?
+                        .unwrap_or(Value::Nil);
+                    locals.insert(name.clone(), Rc::new(RefCell::new(value)));
                 }
-                Command::If(condition, yes, no) => {
-                    let branch = match self.evaluate(line, condition, locals, nesting)? {
-                        Value::Logical(true) => yes,
-                        Value::Logical(false) => no,
-                        _ => return Err(Error::new(line, "IF requires a logical condition")),
-                    };
-                    match self.block(branch, locals, nesting + 1)? {
-                        Flow::Continue => {}
-                        flow => return Ok(flow),
-                    }
+            }
+            Command::Assign(name, expression) => {
+                let value = self.evaluate(line, expression, locals, nesting)?;
+                self.assign(line, name, value, locals, nesting)?;
+            }
+            Command::Evaluate(expression) => {
+                self.evaluate(line, expression, locals, nesting)?;
+            }
+            Command::Database(command) => self.database(line, command, locals, nesting)?,
+            Command::DateFormat(format) => self.dates.format = *format,
+            Command::Century(enabled) => self.dates.century = *enabled,
+            Command::Exact(enabled) => self.exact = *enabled,
+            Command::For {
+                name,
+                start,
+                end,
+                step: increment,
+                body,
+            } => {
+                let start = self.evaluate(line, start, locals, nesting)?;
+                let end = self.evaluate(line, end, locals, nesting)?;
+                let increment = increment
+                    .as_ref()
+                    .map(|expr| self.evaluate(line, expr, locals, nesting))
+                    .transpose()?
+                    .unwrap_or(Value::Integer(1));
+                let end = numeric(line, &end)?;
+                let descending = numeric(line, &increment)? < 0.into();
+                if numeric(line, &increment)? == 0.into() {
+                    return Err(Error::new(line, "FOR requires a nonzero STEP").into());
                 }
-                Command::While(condition, body) => loop {
-                    match self.evaluate(line, condition, locals, nesting)? {
-                        Value::Logical(true) => {}
-                        Value::Logical(false) => break,
-                        _ => return Err(Error::new(line, "DO WHILE requires a logical condition")),
+                numeric(line, &start)?;
+                let slot = locals
+                    .entry(name.clone())
+                    .or_insert_with(|| Rc::new(RefCell::new(Value::Nil)))
+                    .clone();
+                *slot.borrow_mut() = start;
+                loop {
+                    step(line, &mut self.remaining_steps)?;
+                    let current = numeric(line, &slot.borrow())?;
+                    if (!descending && current > end) || (descending && current < end) {
+                        break;
                     }
                     match self.block(body, locals, nesting + 1)? {
                         Flow::Continue | Flow::Loop => {}
                         Flow::Exit => break,
                         flow @ Flow::Return(_) => return Ok(flow),
                     }
+                    let next = numeric_binary(line, Binary::Add, &slot.borrow(), &increment)?;
+                    *slot.borrow_mut() = next;
                     self.debug_statement(line, locals)?;
-                },
-                Command::Exit => return Ok(Flow::Exit),
-                Command::Loop => return Ok(Flow::Loop),
-                Command::Screen(command) => {
-                    self.screen_command(line, command, locals, nesting)?;
                 }
-                Command::Call(name, arguments) => {
-                    self.invoke(line, name, arguments, locals, nesting)?;
+            }
+            Command::Print(newline, values) => {
+                let values = values
+                    .iter()
+                    .map(|expression| self.evaluate(line, expression, locals, nesting))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if *newline {
+                    self.write(line, b"\r\n")?;
                 }
-                Command::Return(value) => {
-                    let value = value
-                        .as_ref()
-                        .map(|expression| self.evaluate(line, expression, locals, nesting))
-                        .transpose()?
-                        .unwrap_or(Value::Nil);
-                    return Ok(Flow::Return(value));
+                for (index, value) in values.into_iter().enumerate() {
+                    if index > 0 {
+                        self.write(line, b" ")?;
+                    }
+                    self.write(line, &display(&value, self.dates))?;
                 }
+            }
+            Command::If(condition, yes, no) => {
+                let branch = match self.evaluate(line, condition, locals, nesting)? {
+                    Value::Logical(true) => yes,
+                    Value::Logical(false) => no,
+                    _ => return Err(Error::new(line, "IF requires a logical condition").into()),
+                };
+                match self.block(branch, locals, nesting + 1)? {
+                    Flow::Continue => {}
+                    flow => return Ok(flow),
+                }
+            }
+            Command::While(condition, body) => loop {
+                match self.evaluate(line, condition, locals, nesting)? {
+                    Value::Logical(true) => {}
+                    Value::Logical(false) => break,
+                    _ => {
+                        return Err(
+                            Error::new(line, "DO WHILE requires a logical condition").into()
+                        );
+                    }
+                }
+                match self.block(body, locals, nesting + 1)? {
+                    Flow::Continue | Flow::Loop => {}
+                    Flow::Exit => break,
+                    flow @ Flow::Return(_) => return Ok(flow),
+                }
+                self.debug_statement(line, locals)?;
+            },
+            Command::Sequence { body, recover } => match self.block(body, locals, nesting + 1) {
+                Err(Fault::Break { value, .. }) => {
+                    if let Some(recover) = recover {
+                        if let Some(target) = &recover.target {
+                            self.assign(
+                                recover.line,
+                                &Expression::Variable(target.clone()),
+                                *value,
+                                locals,
+                                nesting,
+                            )?;
+                        }
+                        return self.block(&recover.body, locals, nesting + 1);
+                    }
+                }
+                result => return result,
+            },
+            Command::Break(value) => {
+                let value = value
+                    .as_ref()
+                    .map(|expression| self.evaluate(line, expression, locals, nesting))
+                    .transpose()?
+                    .unwrap_or(Value::Nil);
+                return Err(Fault::break_with(line, value));
+            }
+            Command::Exit => return Ok(Flow::Exit),
+            Command::Loop => return Ok(Flow::Loop),
+            Command::Screen(command) => {
+                self.screen_command(line, command, locals, nesting)?;
+            }
+            Command::Call(name, arguments) => {
+                self.invoke(line, name, arguments, locals, nesting)?;
+            }
+            Command::Return(value) => {
+                let value = value
+                    .as_ref()
+                    .map(|expression| self.evaluate(line, expression, locals, nesting))
+                    .transpose()?
+                    .unwrap_or(Value::Nil);
+                return Ok(Flow::Return(value));
             }
         }
         Ok(Flow::Continue)
@@ -435,7 +489,7 @@ impl Runtime<'_, '_, '_> {
         command: &ScreenCommand,
         locals: &mut Locals,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         match command {
             ScreenCommand::Prompt {
                 row,
@@ -567,12 +621,12 @@ impl Runtime<'_, '_, '_> {
         expression: Option<&Expression>,
         locals: &Locals,
         nesting: usize,
-    ) -> Result<Option<Rc<[u8]>>, Error> {
+    ) -> Execution<Option<Rc<[u8]>>> {
         expression
             .map(
                 |expression| match self.evaluate(line, expression, locals, nesting)? {
                     Value::Text(value) | Value::Memo(value) => Ok(value),
-                    _ => Err(Error::new(line, "expected a character value")),
+                    _ => Err(Error::new(line, "expected a character value").into()),
                 },
             )
             .transpose()
@@ -600,14 +654,12 @@ impl Runtime<'_, '_, '_> {
         expression: &Expression,
         locals: &Locals,
         nesting: usize,
-    ) -> Result<Value, Error> {
+    ) -> Execution<Value> {
         // A callee can evaluate expressions while its caller still has operands on the stack.
         if self.active_expressions >= MAX_ACTIVE_EXPRESSIONS {
-            return Err(Error::new(
-                line,
-                "expression execution nesting limit exceeded",
-            ));
+            return Err(Error::new(line, "expression execution nesting limit exceeded").into());
         }
+        step(line, &mut self.remaining_steps)?;
         self.active_expressions += 1;
         let result = self.evaluate_value(line, expression, locals, nesting);
         self.active_expressions -= 1;
@@ -620,8 +672,7 @@ impl Runtime<'_, '_, '_> {
         expression: &Expression,
         locals: &Locals,
         nesting: usize,
-    ) -> Result<Value, Error> {
-        step(line, &mut self.remaining_steps)?;
+    ) -> Execution<Value> {
         match expression {
             Expression::Literal(value) => Ok(value.clone()),
             Expression::Variable(name) => {
@@ -630,19 +681,19 @@ impl Runtime<'_, '_, '_> {
                 } else {
                     self.areas
                         .field(line, None, name)?
-                        .ok_or_else(|| Error::new(line, format!("undeclared local {name}")))
+                        .ok_or_else(|| Error::new(line, format!("undeclared local {name}")).into())
                 }
             }
             Expression::Field(alias, name) => self
                 .areas
                 .field(line, Some(alias), name)?
-                .ok_or_else(|| Error::new(line, format!("unknown field {name}"))),
+                .ok_or_else(|| Error::new(line, format!("unknown field {name}")).into()),
             Expression::Array(items) => {
                 let values = items
                     .iter()
                     .map(|item| self.evaluate(line, item, locals, nesting))
                     .collect::<Result<Vec<_>, _>>()?;
-                self.new_array(line, values)
+                self.new_array(line, values).map_err(Fault::from)
             }
             Expression::Subscript(array, index) => {
                 let array = self.evaluate(line, array, locals, nesting)?;
@@ -650,27 +701,12 @@ impl Runtime<'_, '_, '_> {
                 let (array, index) = self.subscript(line, &array, &index)?;
                 Ok(self.arrays[array][index].clone())
             }
-            Expression::Block(parameters, expression) => {
-                self.new_codeblock(line, parameters, expression, locals)
-            }
+            Expression::Block(parameters, expression) => self
+                .new_codeblock(line, parameters, expression, locals)
+                .map_err(Fault::from),
             Expression::Member(object, name, arguments) => {
                 let object = self.evaluate(line, object, locals, nesting)?;
-                let args = arguments
-                    .as_ref()
-                    .map(|arguments| {
-                        arguments
-                            .iter()
-                            .map(|arg| match arg {
-                                Argument::Value(expr) => self.evaluate(line, expr, locals, nesting),
-                                Argument::Omitted => Ok(Value::Nil),
-                                Argument::Reference(_) => {
-                                    unreachable!("method arguments are positional")
-                                }
-                            })
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose()?;
-                self.browse_member(line, &object, name, args.as_deref(), nesting)
+                self.evaluate_member(line, &object, name, arguments.as_deref(), locals, nesting)
             }
             Expression::Call(name, arguments) => {
                 self.invoke(line, name, arguments, locals, nesting)
@@ -685,9 +721,9 @@ impl Runtime<'_, '_, '_> {
                 Ok(Value::Logical(!logical(line, &value)?))
             }
             Expression::Negate(value) => match self.evaluate(line, value, locals, nesting)? {
-                Value::Integer(value) => integer(line, value.checked_neg()),
-                Value::Decimal(value) => decimal(line, value.negate()),
-                _ => Err(Error::new(line, "unary minus requires a numeric value")),
+                Value::Integer(value) => integer(line, value.checked_neg()).map_err(Fault::from),
+                Value::Decimal(value) => decimal(line, value.negate()).map_err(Fault::from),
+                _ => Err(Error::new(line, "unary minus requires a numeric value").into()),
             },
             Expression::Binary(operator, left, right) => {
                 let left = self.evaluate(line, left, locals, nesting)?;
@@ -711,8 +747,31 @@ impl Runtime<'_, '_, '_> {
                         .checked_sub(left.len() + right.len())
                         .ok_or_else(|| Error::new(line, "concatenation limit exceeded"))?;
                 }
-                binary(line, *operator, &left, &right, self.exact)
+                binary(line, *operator, &left, &right, self.exact).map_err(Fault::from)
             }
+        }
+    }
+
+    fn evaluate_member(
+        &mut self,
+        line: usize,
+        object: &Value,
+        name: &str,
+        arguments: Option<&[Argument]>,
+        locals: &Locals,
+        nesting: usize,
+    ) -> Execution<Value> {
+        let values = arguments
+            .map(|arguments| {
+                arguments
+                    .iter()
+                    .map(|argument| self.argument_value(line, argument, locals, nesting))
+                    .collect::<Execution<Vec<_>>>()
+            })
+            .transpose()?;
+        match object {
+            Value::Error(error) => errors::error_member(line, error, name, values.as_deref()),
+            _ => self.browse_member(line, object, name, values.as_deref(), nesting),
         }
     }
 }
@@ -859,6 +918,7 @@ fn display(value: &Value, dates: DateSettings) -> Cow<'_, [u8]> {
         Value::Block(_) => Cow::Borrowed(b"{|| ...}"),
         Value::Browse(_) => Cow::Borrowed(b"TBrowse"),
         Value::Column(_) => Cow::Borrowed(b"TBColumn"),
+        Value::Error(_) => Cow::Borrowed(b"Error"),
     }
 }
 

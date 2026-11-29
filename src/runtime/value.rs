@@ -3,6 +3,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use super::date::Date;
+use super::errors::ErrorObject;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Value {
@@ -16,6 +17,7 @@ pub(crate) enum Value {
     Block(usize),
     Browse(usize),
     Column(usize),
+    Error(ErrorObject),
     Nil,
 }
 

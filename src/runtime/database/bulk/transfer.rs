@@ -2,7 +2,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::super::storage::{MAX_FILE, Staged, Table, read, with_extension};
-use super::{Condition, Error, Range, Runtime, Selection, TransferFormat, Value};
+use super::{Condition, Error, Execution, Range, Runtime, Selection, TransferFormat, Value};
 use crate::runtime::Decimal;
 use crate::runtime::date::Date;
 
@@ -14,7 +14,7 @@ impl Runtime<'_, '_, '_> {
         format: &TransferFormat,
         condition: Option<Condition>,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         let dbf = matches!(format, TransferFormat::Dbf);
         self.areas.check_output_path(line, path, "COPY TO")?;
         if dbf {
@@ -41,7 +41,7 @@ impl Runtime<'_, '_, '_> {
                 if let Some(memo) = memo {
                     memo.commit(line)?;
                 }
-                dbf.commit(line)
+                Ok(dbf.commit(line)?)
             })
         } else {
             let mut bytes = Vec::new();
@@ -49,13 +49,13 @@ impl Runtime<'_, '_, '_> {
                 let source = &runtime.areas.active(line)?.table;
                 write_text_record(line, &mut bytes, source, record, format)?;
                 if bytes.len() >= MAX_FILE {
-                    return Err(Error::new(line, "text file size limit exceeded"));
+                    return Err(Error::new(line, "text file size limit exceeded").into());
                 }
                 Ok(false)
             })
             .and_then(|_| {
                 bytes.push(0x1a);
-                Staged::new(line, path, &bytes)?.commit(line)
+                Ok(Staged::new(line, path, &bytes)?.commit(line)?)
             })
         };
         self.areas.restore_position(line, original)?;
@@ -70,7 +70,7 @@ impl Runtime<'_, '_, '_> {
         format: &TransferFormat,
         condition: Option<Condition>,
         nesting: usize,
-    ) -> Result<(), Error> {
+    ) -> Execution<()> {
         let area = self.areas.active(line)?;
         let source = match format {
             TransferFormat::Dbf => Table::open(line, path.to_owned())?,

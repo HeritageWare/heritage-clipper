@@ -13,6 +13,7 @@ pub(crate) enum DatabaseCommand {
     SetSoftSeek(bool),
     SetFilter(Option<(Expression, String)>),
     Append,
+    Unlock(bool),
     Transfer {
         append: bool,
         path: Expression,
@@ -131,6 +132,8 @@ impl Cursor<'_> {
             ))
         } else if leading(tokens, "APPEND") && self.take_word("BLANK") {
             Append
+        } else if leading(tokens, "UNLOCK") {
+            Unlock(self.take_word("ALL"))
         } else if (leading(tokens, "APPEND") && self.take_word("FROM"))
             || (leading(tokens, "COPY") && self.take_word("TO"))
         {

@@ -109,3 +109,13 @@ cargo test --locked --test stage_7g
 ```
 
 The Stage 7G tests exercise the live evaluator and CLI with independently authored, synthetic fixtures under Apache-2.0. They check byte-exact reads and writes, reference buffers, cursor movement, EOF, handle reuse, DOS error status, rename and erase, workspace containment, directory row types and wildcards, and the virtual drive root. The CA-Clipper 5.2e DOS target carries `implemented-unverified` evidence. Published CA-Clipper 5.3 documentation guides overlapping behavior. [FCREATE()](https://harbour.github.io/doc/clc53.html#fcreate) · [FREAD()](https://harbour.github.io/doc/clc53.html#fread) · [FREADSTR()](https://harbour.github.io/doc/clc53.html#freadstr) · [FERROR()](https://harbour.github.io/doc/clc53.html#ferror) · [DIRECTORY()](https://harbour.github.io/doc/clc53.html#directory) · [CURDIR()](https://harbour.github.io/doc/clc53.html#curdir)
+
+## Stage 9D checks
+
+```sh
+cargo test --locked --test stage_9d
+```
+
+The tests cover nested recovery, unwinding through procedures and codeblocks, handler replacement and restoration, diagnostic lines, headless console recovery, and cleanup after breaks in database callbacks. Locking tests check record numbers and order, file-lock transitions, work-area isolation and close, both scopes of `UNLOCK`, and the run-wide `NETERR()` flag.
+
+Stage 9D uses independently authored source and synthetic DBFs under Apache-2.0. The CA-Clipper 5.2e DOS target carries `implemented-unverified` evidence. Published CA-Clipper 5.3 documentation guides overlapping behavior. [BEGIN SEQUENCE](https://harbour.github.io/doc/clc53.html#begin-sequence-cmd) · [BREAK()](https://harbour.github.io/doc/clc53.html#break) · [ERRORBLOCK()](https://harbour.github.io/doc/clc53.html#errorblock) · [RLOCK()](https://harbour.github.io/doc/clc53.html#rlock) · [DBRLOCK()](https://harbour.github.io/doc/clc53.html#dbrlock) · [FLOCK()](https://harbour.github.io/doc/clc53.html#flock) · [UNLOCK](https://harbour.github.io/doc/clc53.html#unlock-cmd) · [NETERR()](https://harbour.github.io/doc/clc53.html#neterr)
