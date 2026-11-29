@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::value::date;
+use super::date::{Date, DateSettings};
 use super::{Locals, Runtime, Value, number, text};
 use crate::Error;
 use crate::dialect::Expression;
@@ -39,6 +39,13 @@ pub(super) fn extension(name: &str) -> bool {
             | "STOD"
             | "DTOS"
             | "CTOD"
+            | "DTOC"
+            | "YEAR"
+            | "MONTH"
+            | "DAY"
+            | "DOW"
+            | "DATE"
+            | "EMPTY"
     )
 }
 
@@ -75,7 +82,24 @@ impl Runtime<'_, '_, '_> {
             }
             "ACHOICE" => self.achoice(line, args, nesting),
             "TBROWSEDB" | "TBCOLUMNNE" => self.new_control(line, name, args),
-            "STOD" | "DTOS" | "CTOD" => date_function(line, name, args),
+            "STOD" | "DTOS" | "CTOD" | "DTOC" | "YEAR" | "MONTH" | "DAY" | "DOW" => {
+                date_function(line, name, args, self.dates)
+            }
+            "DATE" => {
+                arity(line, args, 0, 0)?;
+                Ok(Value::Date(Date::today(line)?))
+            }
+            "EMPTY" => {
+                arity(line, args, 1, 1)?;
+                Ok(Value::Logical(match &args[0] {
+                    Value::Nil | Value::Logical(false) | Value::Integer(0) => true,
+                    Value::Text(bytes) => bytes.trim_ascii().is_empty(),
+                    Value::Decimal(value) => *value == 0.into(),
+                    Value::Date(date) => date.is_empty(),
+                    Value::Array(id) => self.arrays[*id].is_empty(),
+                    _ => false,
+                }))
+            }
             _ => self.areas.function(line, name, args),
         }
     }
@@ -244,35 +268,29 @@ fn index_at(line: usize, value: &Value, length: usize) -> Result<usize, Error> {
     }
 }
 
-pub(super) fn date_function(line: usize, name: &str, args: &[Value]) -> Result<Value, Error> {
+pub(super) fn date_function(
+    line: usize,
+    name: &str,
+    args: &[Value],
+    settings: DateSettings,
+) -> Result<Value, Error> {
     arity(line, args, 1, 1)?;
     match name {
-        "DTOS" => match &args[0] {
-            Value::Date(bytes) => Ok(Value::Text(Rc::from(*bytes))),
-            _ => Err(Error::new(line, "expected a date")),
-        },
-        "CTOD" => {
-            let input = text(line, &args[0])?.trim_ascii();
-            let mut parts = input.split(|byte| *byte == b'/');
-            let converted = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                (Some(month), Some(day), Some(year), None)
-                    if month.len() == 2 && day.len() == 2 =>
-                {
-                    let mut value = Vec::with_capacity(8);
-                    if year.len() == 2 {
-                        value.extend_from_slice(b"19");
-                    }
-                    value.extend_from_slice(year);
-                    value.extend_from_slice(month);
-                    value.extend_from_slice(day);
-                    date(&value)
-                }
-                _ => None,
-            };
-            Ok(Value::Date(converted.unwrap_or(*b"        ")))
-        }
-        _ => Ok(Value::Date(
-            date(text(line, &args[0])?).unwrap_or(*b"        "),
+        "CTOD" => Ok(Value::Date(
+            settings.parse(text(line, &args[0])?).unwrap_or_default(),
         )),
+        "STOD" => Ok(Value::Date(
+            Date::from_dbf(text(line, &args[0])?).unwrap_or_default(),
+        )),
+        _ => {
+            let Value::Date(date) = args[0] else {
+                return Err(Error::new(line, "expected a date"));
+            };
+            Ok(match name {
+                "DTOS" => Value::Text(Rc::from(date.dbf())),
+                "DTOC" => Value::Text(Rc::from(settings.format(date))),
+                _ => Value::Integer(date.part(name)),
+            })
+        }
     }
 }

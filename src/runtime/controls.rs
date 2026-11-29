@@ -271,8 +271,11 @@ impl Runtime<'_, '_, '_> {
                 for (index, (_, block)) in columns.iter().enumerate() {
                     self.areas.current = area;
                     self.areas.browse_record(line, record)?;
-                    let value =
-                        display(&self.evaluate_block(line, *block, &[], nesting)?).into_owned();
+                    let value = display(
+                        &self.evaluate_block(line, *block, &[], nesting)?,
+                        self.dates,
+                    )
+                    .into_owned();
                     widths[index] = widths[index].max(value.len().min(rectangle.width()));
                     values.push(value);
                 }

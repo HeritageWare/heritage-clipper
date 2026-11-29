@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use xbase_core::records::RecordArea;
 
-use super::super::value::date;
+use super::super::date::Date;
 use super::super::{Decimal, MAX_TEXT_BYTES, Value};
 use crate::Error;
 
@@ -203,7 +203,7 @@ impl Table {
                     )
                 }
             }
-            b'D' => Value::Date(date(bytes).ok_or_else(invalid)?),
+            b'D' => Value::Date(Date::from_dbf(bytes).ok_or_else(invalid)?),
             b'L' => match bytes[0].to_ascii_uppercase() {
                 b'T' | b'Y' => Value::Logical(true),
                 b'F' | b'N' | b'?' | b' ' => Value::Logical(false),
@@ -243,7 +243,7 @@ impl Table {
                 })?;
                 storage[start..].copy_from_slice(formatted.as_bytes());
             }
-            (b'D', Value::Date(value)) => storage.copy_from_slice(value),
+            (b'D', Value::Date(value)) => storage.copy_from_slice(&value.dbf()),
             (b'L', Value::Logical(value)) => storage[0] = if *value { b'T' } else { b'F' },
             (b'M', Value::Text(value)) => {
                 if self.memo_value(

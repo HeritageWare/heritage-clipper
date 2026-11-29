@@ -85,7 +85,7 @@ impl KeySpec {
                 key.resize(self.width, b' ');
                 Ok(key)
             }
-            (KeyKind::Date, Value::Date(date)) if self.width == 8 => Ok(date.to_vec()),
+            (KeyKind::Date, Value::Date(date)) if self.width == 8 => Ok(date.dbf().to_vec()),
             (KeyKind::Numeric, _) => {
                 let value = value
                     .numeric()
@@ -379,9 +379,14 @@ fn key_value(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(builtin) = Builtin::named(name) {
-                builtin.execute(line, &values, &mut Output::Batch(&mut io::sink()))
+                builtin.execute(
+                    line,
+                    &values,
+                    &mut Output::Batch(&mut io::sink()),
+                    Default::default(),
+                )
             } else {
-                date_function(line, name, &values)
+                date_function(line, name, &values, Default::default())
             }
         }
         _ => Err(Error::new(line, "unsupported NTX key expression")),

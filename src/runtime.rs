@@ -15,6 +15,8 @@ use crate::dialect::{
 
 mod builtins;
 mod controls;
+mod date;
+pub(crate) use date::DateFormat;
 mod database;
 mod language;
 mod value;
@@ -26,6 +28,7 @@ use builtins::Builtin;
 use console::{Console, Position, Rectangle};
 use controls::{Browse, Column};
 use database::WorkAreas;
+use date::DateSettings;
 use language::Codeblock;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -72,6 +75,7 @@ fn execute(program: &Program, directory: &Path, output: Output<'_, '_>) -> Resul
         browses: Vec::new(),
         columns: Vec::new(),
         areas: WorkAreas::new(directory),
+        dates: DateSettings::default(),
     };
     match &program.entry {
         Entry::Inline(body) => {
@@ -122,6 +126,7 @@ struct Runtime<'program, 'output, 'backend> {
     browses: Vec<Browse>,
     columns: Vec<Column>,
     areas: WorkAreas,
+    dates: DateSettings,
 }
 
 impl Runtime<'_, '_, '_> {
@@ -186,7 +191,7 @@ impl Runtime<'_, '_, '_> {
                 .map(|slot| slot.borrow().clone())
                 .collect();
             if let Some(builtin) = builtin {
-                builtin.execute(line, &values, &mut self.output)
+                builtin.execute(line, &values, &mut self.output, self.dates)
             } else {
                 self.extension(line, name, &values, nesting)
             }
@@ -224,6 +229,8 @@ impl Runtime<'_, '_, '_> {
                     self.evaluate(line, expression, locals, nesting)?;
                 }
                 Command::Database(command) => self.database(line, command, locals, nesting)?,
+                Command::DateFormat(format) => self.dates.format = *format,
+                Command::Century(enabled) => self.dates.century = *enabled,
                 Command::For {
                     name,
                     start,
@@ -276,7 +283,7 @@ impl Runtime<'_, '_, '_> {
                         if index > 0 {
                             self.write(line, b" ")?;
                         }
-                        self.write(line, &display(&value))?;
+                        self.write(line, &display(&value, self.dates))?;
                     }
                 }
                 Command::If(condition, yes, no) => {
@@ -355,7 +362,7 @@ impl Runtime<'_, '_, '_> {
                     position = self.output.console(line)?.say(
                         line,
                         position,
-                        &display(&value),
+                        &display(&value, self.dates),
                         color.as_deref(),
                     )?;
                     if get.is_some() {
@@ -375,6 +382,7 @@ impl Runtime<'_, '_, '_> {
                         slot,
                         picture.as_deref(),
                         color.as_deref(),
+                        self.dates,
                     )?;
                 }
             }
@@ -557,12 +565,23 @@ fn binary(line: usize, operator: Binary, left: &Value, right: &Value) -> Result<
             value.extend_from_slice(right);
             Ok(Value::Text(Rc::from(value)))
         }
-        (Binary::Equal, Value::Nil, _) | (Binary::Equal, _, Value::Nil) => Ok(Value::Logical(
-            matches!((left, right), (Value::Nil, Value::Nil)),
+        (Binary::Equal | Binary::NotEqual, Value::Nil, _)
+        | (Binary::Equal | Binary::NotEqual, _, Value::Nil) => Ok(Value::Logical(
+            matches!((left, right), (Value::Nil, Value::Nil)) == matches!(operator, Binary::Equal),
         )),
-        (Binary::Equal, Value::Text(a), Value::Text(b)) => Ok(Value::Logical(a == b)),
-        (Binary::Equal, Value::Logical(a), Value::Logical(b)) => Ok(Value::Logical(a == b)),
+        (Binary::Equal | Binary::NotEqual, Value::Text(a), Value::Text(b)) => {
+            compare(line, operator, a.cmp(b))
+        }
+        (Binary::Equal | Binary::NotEqual, Value::Logical(a), Value::Logical(b)) => {
+            compare(line, operator, a.cmp(b))
+        }
+        (Binary::Subtract, Value::Date(a), Value::Date(b)) => Ok(Value::Integer(a.difference(*b))),
         (operator, Value::Date(a), Value::Date(b)) => compare(line, operator, a.cmp(b)),
+        (Binary::Add | Binary::Subtract, Value::Date(date), days)
+        | (Binary::Add, days, Value::Date(date)) => date
+            .offset(number(line, days)?, matches!(operator, Binary::Subtract))
+            .map(Value::Date)
+            .ok_or_else(|| Error::new(line, "date is outside the supported range")),
         _ => numeric_binary(line, operator, left, right),
     }
 }
@@ -595,8 +614,11 @@ fn numeric_binary(
 fn compare(line: usize, operator: Binary, ordering: std::cmp::Ordering) -> Result<Value, Error> {
     Ok(Value::Logical(match operator {
         Binary::Equal => ordering.is_eq(),
+        Binary::NotEqual => ordering.is_ne(),
         Binary::Less => ordering.is_lt(),
+        Binary::LessEqual => ordering.is_le(),
         Binary::Greater => ordering.is_gt(),
+        Binary::GreaterEqual => ordering.is_ge(),
         _ => return Err(Error::new(line, "unsupported operand types")),
     }))
 }
@@ -626,7 +648,7 @@ fn step(line: usize, remaining: &mut usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn display(value: &Value) -> Cow<'_, [u8]> {
+fn display(value: &Value, dates: DateSettings) -> Cow<'_, [u8]> {
     match value {
         Value::Text(value) => Cow::Borrowed(value),
         Value::Integer(value) => Cow::Owned(value.to_string().into_bytes()),
@@ -634,7 +656,7 @@ fn display(value: &Value) -> Cow<'_, [u8]> {
         Value::Logical(false) => Cow::Borrowed(b".F."),
         Value::Nil => Cow::Borrowed(b"NIL"),
         Value::Decimal(value) => Cow::Owned(value.to_string().into_bytes()),
-        Value::Date(value) => Cow::Borrowed(value),
+        Value::Date(value) => Cow::Owned(dates.format(*value)),
         Value::Array(_) => Cow::Borrowed(b"{...}"),
         Value::Block(_) => Cow::Borrowed(b"{|| ...}"),
         Value::Browse(_) => Cow::Borrowed(b"TBrowse"),

@@ -4,22 +4,25 @@ use heritage_dos_console::{COLS, CodePage, KeyCode, KeyEvent, ROWS, ScreenBuffer
 
 use super::{Colors, Position};
 use crate::Error;
+use crate::runtime::Slot;
+use crate::runtime::date::DateSettings;
 use crate::runtime::picture::{Picture, Rule};
-use crate::runtime::{Slot, Value};
-
-type EditableCells = Vec<(usize, Rule)>;
 
 pub(super) struct Field {
     position: Position,
     slot: Slot,
     spec: Rc<[u8]>,
     colors: Colors,
+    dates: DateSettings,
     picture: Picture,
     bytes: Vec<u8>,
-    editable: EditableCells,
+    editable: Vec<(usize, Rule)>,
     caret: usize,
-    edited: Option<Value>,
-    fresh_number: bool,
+    offset: usize,
+    width: usize,
+    dirty: bool,
+    fresh: bool,
+    negative: bool,
 }
 
 impl Field {
@@ -29,59 +32,63 @@ impl Field {
         slot: Slot,
         spec: Option<&[u8]>,
         colors: Colors,
+        dates: DateSettings,
     ) -> Result<Self, Error> {
-        let spec = spec.unwrap_or_default();
-        let (picture, bytes, editable) = Self::prepare(line, position, &slot.borrow(), spec)?;
-        Ok(Self {
-            position,
-            slot,
-            spec: Rc::from(spec),
-            colors,
-            fresh_number: matches!(picture, Picture::Number(_)),
-            picture,
-            bytes,
-            editable,
-            caret: 0,
-            edited: None,
-        })
-    }
-
-    fn prepare(
-        line: usize,
-        position: Position,
-        value: &Value,
-        spec: &[u8],
-    ) -> Result<(Picture, Vec<u8>, EditableCells), Error> {
         if position.row >= ROWS || position.col >= COLS {
             return Err(Error::new(line, "GET starts outside the screen"));
         }
-        let picture = Picture::new(line, value, spec)?;
-        let bytes = picture.format(value);
-        let width = bytes.len().min(COLS - position.col);
-        let editable: Vec<_> = match &picture {
-            Picture::Text(rules) => rules
-                .iter()
-                .copied()
-                .enumerate()
-                .take(width)
-                .filter(|(_, rule)| !matches!(rule, Rule::Literal(_)))
-                .collect(),
-            Picture::Number(_) => (0..width).map(|col| (col, Rule::Digit)).collect(),
-            Picture::Logical => vec![(0, Rule::Logical)],
+        let spec = Rc::from(spec.unwrap_or_default());
+        let picture = Picture::new(line, &slot.borrow(), &spec, dates)?;
+        let mut field = Self {
+            position,
+            slot,
+            spec,
+            colors,
+            dates,
+            picture,
+            bytes: Vec::new(),
+            editable: Vec::new(),
+            caret: 0,
+            offset: 0,
+            width: 0,
+            dirty: false,
+            fresh: false,
+            negative: false,
         };
-        if editable.is_empty() {
+        field.refresh(line)?;
+        Ok(field)
+    }
+
+    fn refresh(&mut self, line: usize) -> Result<(), Error> {
+        let available = COLS - self.position.col;
+        let value = self.slot.borrow();
+        self.bytes = self.picture.buffer(&value, true);
+        self.width = self
+            .picture
+            .width()
+            .unwrap_or(available)
+            .min(self.bytes.len() + self.picture.decoration_width())
+            .min(available);
+        self.editable = self
+            .picture
+            .editable()
+            .take_while(|(column, _)| self.picture.width().is_some() || *column < available)
+            .collect();
+        if self.editable.is_empty() {
             return Err(Error::new(line, "GET needs a nonempty editable field"));
         }
-        Ok((picture, bytes, editable))
+        self.caret = self.caret.min(self.editable.len() - 1);
+        self.dirty = false;
+        self.fresh = self.picture.numeric() || self.picture.clears();
+        self.negative = value.numeric().is_some_and(|value| value < 0.into());
+        drop(value);
+        self.scroll();
+        Ok(())
     }
 
     pub fn reset(&mut self, line: usize) -> Result<(), Error> {
-        (self.picture, self.bytes, self.editable) =
-            Self::prepare(line, self.position, &self.slot.borrow(), &self.spec)?;
-        self.caret = self.caret.min(self.editable.len() - 1);
-        self.edited = None;
-        self.fresh_number = matches!(self.picture, Picture::Number(_));
-        Ok(())
+        self.picture = Picture::new(line, &self.slot.borrow(), &self.spec, self.dates)?;
+        self.refresh(line)
     }
 
     pub fn render(&self, buffer: &mut ScreenBuffer, active: bool) {
@@ -90,19 +97,39 @@ impl Field {
         } else {
             self.colors.unselected.unwrap_or(self.colors.standard)
         };
-        buffer.write_bytes(self.position.row, self.position.col, &self.bytes, attr);
+        let bytes = if self.dirty || active && self.picture.left_justified() && !self.fresh {
+            self.picture.display_buffer(&self.bytes, self.negative)
+        } else {
+            self.picture.formatted(&self.slot.borrow())
+        };
+        let offset = if active { self.offset } else { 0 };
+        let end = (offset + self.width).min(bytes.len());
+        let mut visible = bytes.get(offset..end).unwrap_or_default().to_vec();
+        visible.resize(self.width, b' ');
+        buffer.write_bytes(self.position.row, self.position.col, &visible, attr);
     }
 
     pub fn place_cursor(&self, buffer: &mut ScreenBuffer) {
         buffer.set_cursor(
             self.position.row,
-            self.position.col + self.editable[self.caret].0,
+            self.position.col + self.editable[self.caret].0 - self.offset,
         );
     }
 
+    pub fn valid(&self) -> bool {
+        !self.dirty
+            || self
+                .picture
+                .edited_value(&self.bytes, self.negative)
+                .is_some()
+    }
+
     pub fn commit(&self) {
-        if let Some(value) = &self.edited {
-            *self.slot.borrow_mut() = value.clone();
+        if self.dirty {
+            *self.slot.borrow_mut() = self
+                .picture
+                .edited_value(&self.bytes, self.negative)
+                .expect("READ only commits valid fields");
         }
     }
 
@@ -124,10 +151,7 @@ impl Field {
                 self.move_to(self.caret - 1);
                 self.delete();
             }
-            KeyCode::Delete => {
-                self.fresh_number = false;
-                self.delete();
-            }
+            KeyCode::Delete => self.delete(),
             KeyCode::Char(ch)
                 if !event.modifiers.ctrl && !event.modifiers.alt && !ch.is_control() =>
             {
@@ -141,51 +165,82 @@ impl Field {
 
     fn move_to(&mut self, position: usize) {
         self.caret = position;
-        self.fresh_number = false;
+        self.fresh = false;
+        self.scroll();
+    }
+
+    fn scroll(&mut self) {
+        let column = self.editable[self.caret].0;
+        self.offset = self
+            .offset
+            .min(column)
+            .max((column + 1).saturating_sub(self.width));
+    }
+
+    fn edit_range_end(&self) -> usize {
+        self.picture
+            .point()
+            .filter(|&point| self.editable[self.caret].0 < point)
+            .map_or(self.editable.len(), |point| {
+                self.editable.partition_point(|(col, _)| *col < point)
+            })
     }
 
     fn delete(&mut self) {
-        let mut edited = self.bytes.clone();
-        for pair in self.editable[self.caret..].windows(2) {
-            edited[pair[0].0] = edited[pair[1].0];
+        let end = self.edit_range_end();
+        let cells = &self.editable[self.caret..end];
+        for pair in cells.windows(2) {
+            self.bytes[pair[0].0] = self.bytes[pair[1].0];
         }
-        edited[self.editable.last().unwrap().0] = b' ';
-        self.replace(edited);
+        self.bytes[cells.last().unwrap().0] = b' ';
+        if self.picture.numeric() && self.bytes.iter().all(|byte| !byte.is_ascii_digit()) {
+            self.negative = false;
+        }
+        self.picture.synchronize_logical(&mut self.bytes, b'F');
+        self.fresh = false;
+        self.dirty = true;
+    }
+
+    fn begin_input(&mut self) -> bool {
+        let fresh = self.fresh;
+        if fresh {
+            self.bytes = self.picture.empty_buffer();
+            self.negative = false;
+        }
+        self.fresh = false;
+        self.dirty = true;
+        fresh
     }
 
     fn type_byte(&mut self, byte: u8, insert: bool) {
+        if self.picture.numeric() && self.caret == 0 && matches!(byte, b'-' | b'+') {
+            self.begin_input();
+            self.negative = byte == b'-';
+            return;
+        }
+        if let Some(point) = self.picture.decimal_column(byte) {
+            let fraction = self.editable.partition_point(|(column, _)| *column < point);
+            if fraction < self.editable.len() {
+                if self.fresh {
+                    self.begin_input();
+                }
+                self.move_to(fraction);
+            }
+            return;
+        }
         let (column, rule) = self.editable[self.caret];
-        let byte = if byte == b'-' && self.caret == 0 && matches!(self.picture, Picture::Number(_))
-        {
-            b'-'
-        } else if let Some(byte) = rule.input(byte) {
-            byte
-        } else {
+        let Some(byte) = self.picture.input(rule, byte) else {
             return;
         };
-        let mut edited = self.bytes.clone();
-        if self.fresh_number {
-            edited.fill(b' ');
-        } else if insert {
-            for pair in self.editable[self.caret..].windows(2).rev() {
-                edited[pair[1].0] = edited[pair[0].0];
+        let fresh = self.begin_input();
+        if insert && !fresh {
+            let end = self.edit_range_end();
+            for pair in self.editable[self.caret..end].windows(2).rev() {
+                self.bytes[pair[1].0] = self.bytes[pair[0].0];
             }
         }
-        edited[column] = byte;
-        if self.replace(edited) {
-            self.move_to((self.caret + 1).min(self.editable.len() - 1));
-        }
-    }
-
-    fn replace(&mut self, mut bytes: Vec<u8>) -> bool {
-        if matches!(self.picture, Picture::Logical) && bytes[0] == b' ' {
-            bytes[0] = b'F';
-        }
-        let Some(value) = self.picture.edited_value(&bytes) else {
-            return false;
-        };
-        self.bytes = bytes;
-        self.edited = Some(value);
-        true
+        self.bytes[column] = byte;
+        self.picture.synchronize_logical(&mut self.bytes, byte);
+        self.move_to((self.caret + 1).min(self.editable.len() - 1));
     }
 }

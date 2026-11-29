@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::runtime::Decimal;
 
-const MAX_LINE_BYTES: usize = 4096;
+pub(super) const MAX_LINE_BYTES: usize = 4096;
 const MAX_TOKENS: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,8 +26,11 @@ pub(super) enum Token<'a> {
     At,
     Assign,
     Equal,
+    NotEqual,
     Less,
+    LessEqual,
     Greater,
+    GreaterEqual,
     Plus,
     Minus,
     Times,
@@ -56,7 +59,7 @@ pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, 
     if line.starts_with('*') {
         return Ok(tokens);
     }
-    while !line.is_empty() && !line.starts_with("&&") {
+    while !line.is_empty() && !line.starts_with("&&") && !line.starts_with("//") {
         if tokens.len() == MAX_TOKENS {
             return Err(invalid("token limit exceeded"));
         }
@@ -101,7 +104,11 @@ pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, 
             b'?' => (Token::Print(true), 1),
             b'@' => (Token::At, 1),
             b':' if line.starts_with(":=") => (Token::Assign, 2),
-            b'=' if line.starts_with("==") => (Token::Equal, 2),
+            b'=' => (Token::Equal, if line.starts_with("==") { 2 } else { 1 }),
+            b'<' if line.starts_with("<=") => (Token::LessEqual, 2),
+            b'>' if line.starts_with(">=") => (Token::GreaterEqual, 2),
+            b'<' | b'!' if line.starts_with("<>") || line.starts_with("!=") => (Token::NotEqual, 2),
+            b'#' => (Token::NotEqual, 1),
             b'<' => (Token::Less, 1),
             b'>' => (Token::Greater, 1),
             b'+' => (Token::Plus, 1),

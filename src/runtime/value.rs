@@ -2,13 +2,15 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::rc::Rc;
 
+use super::date::Date;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Value {
     Text(Rc<[u8]>),
     Integer(i64),
     Decimal(Decimal),
     Logical(bool),
-    Date([u8; 8]),
+    Date(Date),
     Array(usize),
     Block(usize),
     Browse(usize),
@@ -167,32 +169,6 @@ impl PartialEq for Decimal {
 }
 
 impl Eq for Decimal {}
-
-pub(super) fn date(bytes: &[u8]) -> Option<[u8; 8]> {
-    if bytes.is_empty() || bytes == b"        " || bytes == b"00000000" {
-        return Some(*b"        ");
-    }
-    let date: [u8; 8] = bytes.try_into().ok()?;
-    let parse = |digits: &[u8]| -> Option<u16> {
-        digits.iter().try_fold(0, |value, byte| {
-            byte.is_ascii_digit()
-                .then(|| value * 10 + u16::from(byte - b'0'))
-        })
-    };
-    let year = parse(&date[..4])?;
-    let month = parse(&date[4..6])?;
-    let day = parse(&date[6..])?;
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
-            29
-        }
-        2 => 28,
-        _ => return None,
-    };
-    (year != 0 && (1..=days).contains(&day)).then_some(date)
-}
 
 #[cfg(test)]
 mod tests {

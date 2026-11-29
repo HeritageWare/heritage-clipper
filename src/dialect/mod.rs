@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::runtime::Value;
+use crate::runtime::{DateFormat, Value};
 use crate::{Error, MAX_SOURCE_BYTES};
 
 mod database;
@@ -21,8 +21,11 @@ pub(crate) enum Binary {
     Subtract,
     Multiply,
     Equal,
+    NotEqual,
     Less,
+    LessEqual,
     Greater,
+    GreaterEqual,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +55,8 @@ pub(crate) enum Command {
         body: Vec<Statement>,
     },
     Database(Box<DatabaseCommand>),
+    DateFormat(DateFormat),
+    Century(bool),
     Print(bool, Vec<Expression>),
     If(Expression, Vec<Statement>, Vec<Statement>),
     While(Expression, Vec<Statement>),
@@ -130,13 +135,12 @@ pub(crate) struct Procedure {
     pub body: Vec<Statement>,
 }
 
-pub(crate) fn parse(source: &str) -> Result<Program, Error> {
-    if source.len() > MAX_SOURCE_BYTES {
+pub(crate) fn parse(source: &preprocessor::Expanded) -> Result<Program, Error> {
+    if source.text.len() > MAX_SOURCE_BYTES {
         return Err(Error::new(1, "source size limit exceeded"));
     }
     let mut lines = Vec::new();
-    for (index, line) in source.split('\n').enumerate() {
-        let number = index + 1;
+    for (line, &number) in source.text.split('\n').zip(&source.lines) {
         let tokens = tokenize(line.strip_suffix('\r').unwrap_or(line), number)?;
         if !tokens.is_empty() {
             if lines.len() == MAX_STATEMENTS {
@@ -237,6 +241,10 @@ fn procedure_symbol(name: &str) -> String {
     const SIGNIFICANT_BYTES: usize = 10;
     // The lexer recognizes only ASCII identifiers.
     name[..name.len().min(SIGNIFICANT_BYTES)].to_ascii_uppercase()
+}
+
+fn is_expression(source: &str, line: usize) -> bool {
+    parse_index_expression(source, line).is_ok()
 }
 
 fn leading(tokens: &[Token<'_>], word: &str) -> bool {
@@ -341,6 +349,19 @@ fn block(
             } else {
                 Command::Loop
             }
+        } else if leading(tokens, "SET") && leading(&tokens[1..], "DATE") {
+            cursor.position += 1;
+            cursor.take_word("TO");
+            let format = DateFormat::named(&cursor.name()?)
+                .ok_or_else(|| Error::new(*line, "unknown SET DATE format"))?;
+            Command::DateFormat(format)
+        } else if leading(tokens, "SET") && leading(&tokens[1..], "CENTURY") {
+            cursor.position += 1;
+            Command::Century(match cursor.name()?.as_str() {
+                "ON" => true,
+                "OFF" => false,
+                _ => return Err(Error::new(*line, "SET CENTURY requires ON or OFF")),
+            })
         } else if let Some(screen) = cursor.screen_command()? {
             Command::Screen(Box::new(screen))
         } else if let Some(database) = cursor.database_command()? {
@@ -690,8 +711,11 @@ impl Cursor<'_> {
             }
             let (precedence, operator) = match self.tokens.get(self.position) {
                 Some(Token::Equal) => (1, Binary::Equal),
+                Some(Token::NotEqual) => (1, Binary::NotEqual),
                 Some(Token::Less) => (1, Binary::Less),
+                Some(Token::LessEqual) => (1, Binary::LessEqual),
                 Some(Token::Greater) => (1, Binary::Greater),
+                Some(Token::GreaterEqual) => (1, Binary::GreaterEqual),
                 Some(Token::Plus) => (2, Binary::Add),
                 Some(Token::Minus) => (2, Binary::Subtract),
                 Some(Token::Times) => (3, Binary::Multiply),

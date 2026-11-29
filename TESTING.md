@@ -37,4 +37,17 @@ Stage 1C tests exercise shared array references, codeblock parameters and captur
 
 Storage cases check DBF bytes and record cursors, deleted record visibility, DBT values across blocks, deterministic multi-page NTX files, and indexed seeks for text, numeric, and date keys. They also check rejection of malformed input, stale writer detection, stale index repair, and preservation of the previous DBF and memo value when an index rename fails. `examples/customers.dbf` is an independently authored synthetic 0x03 table with two character fields and three synthetic example records. It, the key script, and executable examples are distributed under Apache-2.0.
 
-Stage 1C carries `implemented-unverified` evidence for the CA-Clipper 5.2e DOS target. The tests use synthetic storage fixtures and exercise the documented [B-P2 profile](README.md#b-p2-boundaries). UI descriptions from CA-Clipper 5.3 and public NTX layout declarations provide historical context. [AChoice](https://harbour.github.io/doc/clc53.html#achoice) · [TBrowseDB](https://harbour.github.io/doc/clc53.html#tbrowsedb) · [NTX layout](https://github.com/harbour/core/blob/master/include/hbrddntx.h)
+Stage 1C carries `implemented-unverified` evidence for the CA-Clipper 5.2e DOS target. The tests use synthetic storage fixtures and exercise the documented [profile boundaries](README.md#profile-boundaries). UI descriptions from CA-Clipper 5.3 and public NTX layout declarations provide historical context. [AChoice](https://harbour.github.io/doc/clc53.html#achoice) · [TBrowseDB](https://harbour.github.io/doc/clc53.html#tbrowsedb) · [NTX layout](https://github.com/harbour/core/blob/master/include/hbrddntx.h)
+
+## Stage 2E checks
+
+```sh
+cargo test --locked --lib
+cargo test --locked --test stage_2e
+cargo run --locked -- run --tui examples/pictures_and_dates.prg
+cargo run --locked -- run --headless-keys examples/pictures_and_dates.keys examples/pictures_and_dates.prg
+```
+
+Unit tests verify preprocessing token boundaries and match limits, Gregorian leap days, date range checks, and DBF date bytes. Batch tests exercise rule precedence, list and result markers, optional clauses, conditional headers, expansion limits, and physical line diagnostics. Picture and date tests assert exact formatted bytes, date arithmetic and comparison, and the subprocess clock override. Headless tests inspect caret movement across phone literals, a scrolled character `GET`, capitalization and first-key clearing, decimal entry, zero blanking, and valid and invalid date input. The CLI test replays the [picture and date walkthrough](README.md#pictures-and-dates).
+
+Stage 2E examples, scripted keys, and inline test fixtures are independently authored and distributed under Apache-2.0. Stage 2E carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. Historical CA-Clipper 5.3 documentation guides overlapping behavior. [Preprocessor rules](https://harbour.github.io/doc/clc53.html#pp-command-or-pp-translate) · [TRANSFORM()](https://harbour.github.io/doc/clc53.html#transform) · [GET](https://harbour.github.io/doc/clc53.html#at-get-cmd) · [SET DATE](https://harbour.github.io/doc/clc53.html#set-date-cmd) · [SET EPOCH](https://harbour.github.io/doc/clc53.html#set-epoch-cmd)

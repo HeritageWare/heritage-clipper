@@ -5,6 +5,7 @@ use heritage_dos_console::{
     Attr, BoxStyle, COLS, ConsoleBackend, KeyCode, KeyEvent, ROWS, ScreenBuffer, encode_char,
 };
 
+use super::date::DateSettings;
 use super::{MAX_TEXT_BYTES, Slot, Value, number, step};
 use crate::Error;
 
@@ -350,6 +351,7 @@ impl<'backend> Console<'backend> {
         slot: Slot,
         picture: Option<&[u8]>,
         color: Option<&[u8]>,
+        dates: DateSettings,
     ) -> Result<(), Error> {
         if self.fields.len() == MAX_FIELDS {
             return Err(Error::new(line, "GET field limit exceeded"));
@@ -363,7 +365,7 @@ impl<'backend> Console<'backend> {
         } else {
             self.colors
         };
-        let field = Field::new(line, position, slot, picture, colors)?;
+        let field = Field::new(line, position, slot, picture, colors, dates)?;
         field.render(&mut self.buffer, false);
         self.buffer.set_cursor(position.row, position.col);
         self.fields.push(field);
@@ -389,6 +391,8 @@ impl<'backend> Console<'backend> {
             step(line, remaining_steps)?;
             match event.code {
                 KeyCode::Esc => break false,
+                KeyCode::Enter | KeyCode::Down | KeyCode::Tab | KeyCode::Up | KeyCode::BackTab
+                    if !fields[index].valid() => {}
                 KeyCode::Enter if index + 1 == fields.len() => break true,
                 KeyCode::Enter | KeyCode::Down | KeyCode::Tab => {
                     fields[index].render(&mut self.buffer, false);

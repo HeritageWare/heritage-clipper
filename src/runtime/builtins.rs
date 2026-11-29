@@ -5,6 +5,7 @@ use std::time::Duration;
 use heritage_dos_console::{COLS, ROWS};
 
 use super::console::{Position, Rectangle};
+use super::date::DateSettings;
 use super::picture::{Picture, change_case, format_number};
 use super::{MAX_TEXT_BYTES, Output, Value, number, numeric, text};
 use crate::Error;
@@ -76,6 +77,7 @@ impl Builtin {
         line: usize,
         args: &[Value],
         output: &mut Output<'_, '_>,
+        dates: DateSettings,
     ) -> Result<Value, Error> {
         if !self.arity().contains(&args.len()) {
             return Err(Error::new(line, "incorrect number of function arguments"));
@@ -195,7 +197,7 @@ impl Builtin {
             Self::Val => parse_number(line, text(line, &args[0])?).map(Value::Integer),
             Self::Transform => {
                 let mask = text(line, &args[1])?;
-                let picture = Picture::new(line, &args[0], mask)?;
+                let picture = Picture::new(line, &args[0], mask, dates)?;
                 Ok(Value::Text(Rc::from(picture.format(&args[0]))))
             }
             Self::Chr => {
