@@ -1,23 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use crate::runtime::Value;
 use crate::{Error, MAX_SOURCE_BYTES};
 
+mod database;
 mod lexer;
+pub(crate) mod preprocessor;
+pub(crate) use database::{DatabaseCommand, FieldTarget, Navigation, parse_index_expression};
 use lexer::{Token, tokenize};
 
 const MAX_STATEMENTS: usize = 4096;
 const MAX_NESTING: usize = 32;
 const MAX_EXPRESSION_NESTING: usize = 64;
 const MAX_PROCEDURE_ARGUMENTS: usize = 64;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Value {
-    Text(Rc<[u8]>),
-    Integer(i64),
-    Logical(bool),
-    Nil,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Binary {
@@ -29,10 +25,15 @@ pub(crate) enum Binary {
     Greater,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Expression {
     Literal(Value),
     Variable(String),
+    Field(String, String),
+    Array(Vec<Self>),
+    Subscript(Box<Self>, Box<Self>),
+    Block(Vec<String>, Rc<Self>),
+    Member(Box<Self>, String, Option<Vec<Argument>>),
     Call(String, Vec<Argument>),
     Negate(Box<Self>),
     Binary(Binary, Box<Self>, Box<Self>),
@@ -41,7 +42,16 @@ pub(crate) enum Expression {
 #[derive(Debug)]
 pub(crate) enum Command {
     Local(Vec<(String, Option<Expression>)>),
-    Assign(String, Expression),
+    Assign(Expression, Expression),
+    Evaluate(Expression),
+    For {
+        name: String,
+        start: Expression,
+        end: Expression,
+        step: Option<Expression>,
+        body: Vec<Statement>,
+    },
+    Database(Box<DatabaseCommand>),
     Print(bool, Vec<Expression>),
     If(Expression, Vec<Statement>, Vec<Statement>),
     While(Expression, Vec<Statement>),
@@ -92,7 +102,7 @@ pub(crate) enum BoxFrame {
     Custom(Expression),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Argument {
     Value(Expression),
     Reference(String),
@@ -177,7 +187,7 @@ fn routine_body(
     position: &mut usize,
     parameters: &[String],
 ) -> Result<Vec<Statement>, Error> {
-    let body = block(lines, position, 0, false)?;
+    let body = block(lines, position, 0, None)?;
     let mut names: HashSet<_> = parameters.iter().map(String::as_str).collect();
     for statement in &body {
         let Command::Local(declarations) = &statement.command else {
@@ -241,14 +251,13 @@ fn block(
     lines: &[(usize, Vec<Token<'_>>)],
     position: &mut usize,
     depth: usize,
-    in_loop: bool,
+    loop_end: Option<&str>,
 ) -> Result<Vec<Statement>, Error> {
     let mut statements = Vec::new();
     while let Some((line, tokens)) = lines.get(*position) {
         if leading(tokens, "ELSE")
             || leading(tokens, "ENDIF")
-            || (in_loop
-                && leading(tokens, "ENDDO")
+            || (loop_end.is_some_and(|word| leading(tokens, word))
                 && !matches!(tokens.get(1), Some(Token::Assign | Token::Open)))
             || declaration(tokens)
         {
@@ -266,9 +275,9 @@ fn block(
             }
             let condition = cursor.expression(0, 0)?;
             cursor.finish()?;
-            let yes = block(lines, position, depth + 1, in_loop)?;
+            let yes = block(lines, position, depth + 1, loop_end)?;
             let no = if consume(lines, position, "ELSE")? {
-                block(lines, position, depth + 1, in_loop)?
+                block(lines, position, depth + 1, loop_end)?
             } else {
                 Vec::new()
             };
@@ -287,13 +296,44 @@ fn block(
             cursor.position += 1;
             let condition = cursor.expression(0, 0)?;
             cursor.finish()?;
-            let body = block(lines, position, depth + 1, true)?;
+            let body = block(lines, position, depth + 1, Some("ENDDO"))?;
             if !consume(lines, position, "ENDDO")? {
                 return Err(Error::new(*line, "DO WHILE requires ENDDO"));
             }
             Command::While(condition, body)
+        } else if leading(tokens, "FOR") && matches!(tokens.get(1), Some(Token::Word(_))) {
+            if depth == MAX_NESTING {
+                return Err(Error::new(*line, "statement nesting limit exceeded"));
+            }
+            let name = cursor.name()?;
+            cursor.require(&Token::Assign, "FOR requires :=")?;
+            let start = cursor.expression(0, 0)?;
+            cursor.require_word("TO")?;
+            let end = cursor.expression(0, 0)?;
+            let step = cursor.optional_clause("STEP")?;
+            cursor.finish()?;
+            let body = block(lines, position, depth + 1, Some("NEXT"))?;
+            let Some((next_line, next)) = lines
+                .get(*position)
+                .filter(|(_, tokens)| leading(tokens, "NEXT"))
+            else {
+                return Err(Error::new(*line, "FOR requires NEXT"));
+            };
+            if !matches!(next.as_slice(), [_])
+                && !matches!(next.as_slice(), [_, Token::Word(var)] if var.eq_ignore_ascii_case(&name))
+            {
+                return Err(Error::new(*next_line, "NEXT variable must match FOR"));
+            }
+            *position += 1;
+            Command::For {
+                name,
+                start,
+                end,
+                step,
+                body,
+            }
         } else if tokens.len() == 1 && (leading(tokens, "EXIT") || leading(tokens, "LOOP")) {
-            if !in_loop {
+            if loop_end.is_none() {
                 return Err(Error::new(*line, "EXIT and LOOP require DO WHILE"));
             }
             if leading(tokens, "EXIT") {
@@ -303,6 +343,8 @@ fn block(
             }
         } else if let Some(screen) = cursor.screen_command()? {
             Command::Screen(Box::new(screen))
+        } else if let Some(database) = cursor.database_command()? {
+            Command::Database(Box::new(database))
         } else if leading(tokens, "LOCAL") {
             if depth != 0
                 || statements.last().is_some_and(|statement: &Statement| {
@@ -353,12 +395,19 @@ fn block(
             Command::Print(newline, values)
         } else {
             cursor.position = 0;
-            let name = cursor.name()?;
+            let target = cursor.expression(0, 0)?;
             if cursor.take(&Token::Assign) {
-                Command::Assign(name, cursor.expression(0, 0)?)
-            } else if cursor.take(&Token::Open) {
-                let arguments = cursor.parenthesized_arguments(0)?;
-                Command::Call(procedure_symbol(&name), arguments)
+                if !matches!(
+                    target,
+                    Expression::Variable(_) | Expression::Field(..) | Expression::Subscript(..)
+                ) {
+                    return Err(Error::new(*line, "expected an assignable expression"));
+                }
+                Command::Assign(target, cursor.expression(0, 0)?)
+            } else if let Expression::Call(name, arguments) = target {
+                Command::Call(name, arguments)
+            } else if matches!(target, Expression::Member(_, _, Some(_))) {
+                Command::Evaluate(target)
             } else {
                 return Err(Error::new(
                     *line,
@@ -502,6 +551,18 @@ impl Cursor<'_> {
         }
     }
 
+    fn require(&mut self, token: &Token<'_>, message: &str) -> Result<(), Error> {
+        self.take(token)
+            .then_some(())
+            .ok_or_else(|| Error::new(self.line, message))
+    }
+
+    fn require_word(&mut self, word: &str) -> Result<(), Error> {
+        self.take_word(word)
+            .then_some(())
+            .ok_or_else(|| Error::new(self.line, format!("expected {word}")))
+    }
+
     fn name(&mut self) -> Result<String, Error> {
         if let Some(Token::Word(name)) = self.tokens.get(self.position) {
             self.position += 1;
@@ -588,17 +649,21 @@ impl Cursor<'_> {
             Some(Token::Text(value)) => {
                 Expression::Literal(Value::Text(Rc::from(value.as_bytes())))
             }
-            Some(Token::Integer(value)) => Expression::Literal(Value::Integer(*value)),
+            Some(Token::Integer(value, _)) => Expression::Literal(Value::Integer(*value)),
+            Some(Token::Decimal(value, _)) => Expression::Literal(Value::Decimal(*value)),
             Some(Token::Logical(value)) => Expression::Literal(Value::Logical(*value)),
             Some(Token::Nil) => Expression::Literal(Value::Nil),
             Some(Token::Word(name)) => {
                 if self.take(&Token::Open) {
                     let arguments = self.parenthesized_arguments(depth + 1)?;
                     Expression::Call(procedure_symbol(name), arguments)
+                } else if self.take(&Token::Arrow) {
+                    Expression::Field(name.to_ascii_uppercase(), self.name()?)
                 } else {
                     Expression::Variable(name.to_ascii_uppercase())
                 }
             }
+            Some(Token::Brace) => self.brace_expression(depth + 1)?,
             Some(Token::Minus) => Expression::Negate(Box::new(self.expression(4, depth + 1)?)),
             Some(Token::Open) => {
                 let value = self.expression(0, depth + 1)?;
@@ -608,6 +673,21 @@ impl Cursor<'_> {
             _ => return Err(Error::new(self.line, "expected expression")),
         };
         loop {
+            if self.take(&Token::Bracket) {
+                let index = self.expression(0, depth + 1)?;
+                self.require(&Token::EndBracket, "missing closing bracket")?;
+                left = Expression::Subscript(Box::new(left), Box::new(index));
+                continue;
+            }
+            if self.take(&Token::Colon) {
+                let name = self.name()?;
+                let args = self
+                    .take(&Token::Open)
+                    .then(|| self.parenthesized_arguments(depth + 1))
+                    .transpose()?;
+                left = Expression::Member(Box::new(left), name, args);
+                continue;
+            }
             let (precedence, operator) = match self.tokens.get(self.position) {
                 Some(Token::Equal) => (1, Binary::Equal),
                 Some(Token::Less) => (1, Binary::Less),
@@ -625,5 +705,41 @@ impl Cursor<'_> {
             left = Expression::Binary(operator, Box::new(left), Box::new(right));
         }
         Ok(left)
+    }
+    fn brace_expression(&mut self, depth: usize) -> Result<Expression, Error> {
+        let result = if self.take(&Token::Pipe) {
+            let mut params = Vec::new();
+            if !self.take(&Token::Pipe) {
+                loop {
+                    let name = self.name()?;
+                    if params.contains(&name) {
+                        return Err(Error::new(
+                            self.line,
+                            format!("duplicate codeblock parameter {name}"),
+                        ));
+                    }
+                    params.push(name);
+                    if !self.take(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.require(&Token::Pipe, "missing closing codeblock pipe")?;
+            }
+            Expression::Block(params, Rc::new(self.expression(0, depth)?))
+        } else {
+            let mut items = Vec::new();
+            if self.take(&Token::EndBrace) {
+                return Ok(Expression::Array(items));
+            }
+            loop {
+                items.push(self.expression(0, depth)?);
+                if !self.take(&Token::Comma) {
+                    break;
+                }
+            }
+            Expression::Array(items)
+        };
+        self.require(&Token::EndBrace, "missing closing brace")?;
+        Ok(result)
     }
 }

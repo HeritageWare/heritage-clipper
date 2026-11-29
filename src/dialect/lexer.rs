@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::runtime::Decimal;
 
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_TOKENS: usize = 256;
@@ -7,7 +8,18 @@ const MAX_TOKENS: usize = 256;
 pub(super) enum Token<'a> {
     Word(&'a str),
     Text(&'a str),
-    Integer(i64),
+    Integer(i64, &'a str),
+    Decimal(Decimal, &'a str),
+    Arrow,
+    Colon,
+    Brace,
+    EndBrace,
+    Pipe,
+    Bracket,
+    EndBracket,
+    Dot,
+    Slash,
+    Backslash,
     Logical(bool),
     Nil,
     Print(bool),
@@ -59,16 +71,8 @@ pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, 
                     .ok_or_else(|| invalid("unterminated character literal"))?;
                 (Token::Text(&line[1..end]), end + 1)
             }
-            b'0'..=b'9' => {
-                let length = bytes
-                    .iter()
-                    .take_while(|byte| byte.is_ascii_digit())
-                    .count();
-                let number = line[..length]
-                    .parse()
-                    .map_err(|_| invalid("integer literal is outside the supported range"))?;
-                (Token::Integer(number), length)
-            }
+            b'0'..=b'9' => numeric(line, number)?,
+            b'.' if bytes.get(1).is_some_and(u8::is_ascii_digit) => numeric(line, number)?,
             b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                 let length = bytes
                     .iter()
@@ -101,6 +105,16 @@ pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, 
             b'<' => (Token::Less, 1),
             b'>' => (Token::Greater, 1),
             b'+' => (Token::Plus, 1),
+            b'-' if line.starts_with("->") => (Token::Arrow, 2),
+            b':' => (Token::Colon, 1),
+            b'{' => (Token::Brace, 1),
+            b'}' => (Token::EndBrace, 1),
+            b'|' => (Token::Pipe, 1),
+            b'[' => (Token::Bracket, 1),
+            b']' => (Token::EndBracket, 1),
+            b'.' => (Token::Dot, 1),
+            b'/' => (Token::Slash, 1),
+            b'\\' => (Token::Backslash, 1),
             b'-' => (Token::Minus, 1),
             b'*' => (Token::Times, 1),
             b'(' => (Token::Open, 1),
@@ -112,4 +126,26 @@ pub(super) fn tokenize(mut line: &str, number: usize) -> Result<Vec<Token<'_>>, 
         line = line[length..].trim_ascii_start();
     }
     Ok(tokens)
+}
+
+fn numeric(source: &str, line: usize) -> Result<(Token<'_>, usize), Error> {
+    let digits = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let bytes = source.as_bytes();
+    let whole = digits(bytes);
+    if bytes.get(whole) == Some(&b'.') && bytes.get(whole + 1).is_some_and(u8::is_ascii_digit) {
+        let length = whole + 1 + digits(&bytes[whole + 1..]);
+        let value = Decimal::parse(&source[..length])
+            .ok_or_else(|| Error::new(line, "decimal literal is outside the supported range"))?;
+        Ok((Token::Decimal(value, &source[..length]), length))
+    } else {
+        let value = source[..whole]
+            .parse()
+            .map_err(|_| Error::new(line, "integer literal is outside the supported range"))?;
+        Ok((Token::Integer(value, &source[..whole]), whole))
+    }
 }

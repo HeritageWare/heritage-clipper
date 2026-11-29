@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::io::Write;
+use std::path::Path;
 
 use heritage_dos_console::{ConsoleBackend, ScreenBuffer};
 
@@ -39,12 +40,28 @@ impl std::error::Error for Error {}
 
 /// Parse a source program and execute it with a fresh local scope.
 pub fn run(source: &str, output: &mut impl Write) -> Result<(), Error> {
-    let program = dialect::parse(source)?;
-    runtime::run(&program, output)
+    run_in(source, Path::new("."), output)
+}
+
+/// Execute a program using the supplied directory for relative includes and data files.
+pub fn run_in(source: &str, directory: &Path, output: &mut impl Write) -> Result<(), Error> {
+    let expanded = dialect::preprocessor::expand(source, directory)?;
+    let program = dialect::parse(&expanded)?;
+    runtime::run(&program, directory, output)
 }
 
 /// Parse and execute a program with an 80×25 CP437 screen and a keyboard backend.
 pub fn run_console(source: &str, backend: &mut impl ConsoleBackend) -> Result<ScreenBuffer, Error> {
-    let program = dialect::parse(source)?;
-    runtime::run_console(&program, backend)
+    run_console_in(source, Path::new("."), backend)
+}
+
+/// Execute a console program using the supplied directory for relative includes and data files.
+pub fn run_console_in(
+    source: &str,
+    directory: &Path,
+    backend: &mut impl ConsoleBackend,
+) -> Result<ScreenBuffer, Error> {
+    let expanded = dialect::preprocessor::expand(source, directory)?;
+    let program = dialect::parse(&expanded)?;
+    runtime::run_console(&program, directory, backend)
 }

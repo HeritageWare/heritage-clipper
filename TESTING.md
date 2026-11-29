@@ -26,4 +26,15 @@ The demo and key script are independently authored Apache-2.0 fixtures. The scri
 
 Tests inspect screen cells and attributes before and after editing and region restoration, check scripted `INKEY()` codes and wait modes, and compare the demo's CLI snapshot byte for byte with the backend snapshot. The 80×25 CP437 console cases carry `implemented-unverified` evidence for the CA-Clipper 5.2e DOS target. The published CA-Clipper 5.3 descriptions guide overlapping syntax and behavior. [`@...GET`](https://harbour.github.io/doc/clc53.html#at-get-cmd) · [`READ`](https://harbour.github.io/doc/clc53.html#read-cmd) · [`SETCOLOR()`](https://harbour.github.io/doc/clc53.html#setcolor) · [`INKEY()`](https://harbour.github.io/doc/clc53.html#inkey)
 
-The interactive baseline covers positioned output, basic field pictures, boxes, screen save and restore, and keyboard-driven loops. `ACHOICE()`, `TBROWSE`, the preprocessor, the `DBFNTX` RDD, and the `.OBJ`/`.EXE` linker remain pending.
+## Stage 1C checks
+
+```sh
+cargo test --offline --locked --workspace
+cargo test --locked --test stage_1c
+```
+
+Stage 1C tests exercise shared array references, codeblock parameters and captured locals, decimal loop bounds, and workspace-scoped headers. The console tests verify menu scrolling, disabled items, cancellation, browse row and header rendering, and selection attributes. The customer demo test runs the CLI in headless mode, reopens the edited DBF, and seeks the updated name through the persisted index. The [browse and edit walkthrough](README.md#browse-and-edit-customers) also runs in a terminal.
+
+Storage cases check DBF bytes and record cursors, deleted record visibility, DBT values across blocks, deterministic multi-page NTX files, and indexed seeks for text, numeric, and date keys. They also check rejection of malformed input, stale writer detection, stale index repair, and preservation of the previous DBF and memo value when an index rename fails. `examples/customers.dbf` is an independently authored synthetic 0x03 table with two character fields and three synthetic example records. It, the key script, and executable examples are distributed under Apache-2.0.
+
+Stage 1C carries `implemented-unverified` evidence for the CA-Clipper 5.2e DOS target. The tests use synthetic storage fixtures and exercise the documented [B-P2 profile](README.md#b-p2-boundaries). UI descriptions from CA-Clipper 5.3 and public NTX layout declarations provide historical context. [AChoice](https://harbour.github.io/doc/clc53.html#achoice) · [TBrowseDB](https://harbour.github.io/doc/clc53.html#tbrowsedb) · [NTX layout](https://github.com/harbour/core/blob/master/include/hbrddntx.h)

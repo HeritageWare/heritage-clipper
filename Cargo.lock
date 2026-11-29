@@ -96,6 +96,7 @@ name = "heritage-clipper"
 version = "0.1.0"
 dependencies = [
  "heritage-dos-console",
+ "xbase-core",
 ]
 
 [[package]]
@@ -336,3 +337,8 @@ checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
 ]
+
+[[package]]
+name = "xbase-core"
+version = "0.1.0"
+source = "git+https://github.com/HeritageWare/xbase-core.git?rev=30a3de5a4c33ca25e747fd6502453954f843b859#30a3de5a4c33ca25e747fd6502453954f843b859"

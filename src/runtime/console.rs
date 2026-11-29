@@ -30,13 +30,14 @@ impl Position {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Rectangle {
     pub start: Position,
     pub end: Position,
 }
 
 impl Rectangle {
-    fn clipped(&self) -> Self {
+    pub fn clipped(&self) -> Self {
         Self {
             start: self.start,
             end: Position {
@@ -46,11 +47,11 @@ impl Rectangle {
         }
     }
 
-    fn width(&self) -> usize {
+    pub fn width(&self) -> usize {
         (self.end.col + 1).saturating_sub(self.start.col)
     }
 
-    fn height(&self) -> usize {
+    pub fn height(&self) -> usize {
         (self.end.row + 1).saturating_sub(self.start.row)
     }
 }
@@ -178,7 +179,11 @@ impl<'backend> Console<'backend> {
         Ok(())
     }
 
-    fn key(&mut self, line: usize, timeout: Option<Duration>) -> Result<Option<KeyEvent>, Error> {
+    pub fn key(
+        &mut self,
+        line: usize,
+        timeout: Option<Duration>,
+    ) -> Result<Option<KeyEvent>, Error> {
         self.present(line)?;
         self.backend
             .read_key(timeout)
@@ -221,6 +226,26 @@ impl<'backend> Console<'backend> {
     pub fn clear(&mut self) {
         self.buffer.clear(self.colors.standard);
         self.buffer.set_cursor(0, 0);
+    }
+
+    pub fn control_row(&mut self, rectangle: &Rectangle, row: usize, bytes: &[u8], selected: bool) {
+        let attr = if selected {
+            self.colors.enhanced
+        } else {
+            self.colors.standard
+        };
+        let end = rectangle.width();
+        let row = rectangle.start.row + row;
+        self.buffer.write_bytes(
+            row,
+            rectangle.start.col,
+            &bytes[..bytes.len().min(end)],
+            attr,
+        );
+        for col in bytes.len().min(end)..end {
+            self.buffer
+                .set_cell(row, rectangle.start.col + col, b' ', attr);
+        }
     }
 
     pub fn say(

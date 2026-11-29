@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 heritage-dos-console = { path = "../heritage-dos-console" }
+xbase-core = { git = "https://github.com/HeritageWare/xbase-core.git", rev = "30a3de5a4c33ca25e747fd6502453954f843b859" }
 
 [lints.rust]
 unsafe_code = "forbid"

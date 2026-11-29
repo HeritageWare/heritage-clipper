@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::Path;
 use std::rc::Rc;
 
 use heritage_dos_console::{BoxStyle, ConsoleBackend, ScreenBuffer};
@@ -9,15 +10,23 @@ use heritage_dos_console::{BoxStyle, ConsoleBackend, ScreenBuffer};
 use crate::Error;
 use crate::dialect::{
     Argument, Binary, BoxFrame, Command, Entry, Expression, Procedure, Program, ScreenCommand,
-    Statement, Value,
+    Statement,
 };
 
 mod builtins;
+mod controls;
+mod database;
+mod language;
+mod value;
+pub(crate) use value::{Decimal, Value};
 mod console;
 mod picture;
 
 use builtins::Builtin;
 use console::{Console, Position, Rectangle};
+use controls::{Browse, Column};
+use database::WorkAreas;
+use language::Codeblock;
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_CONCAT_BYTES: usize = 8 * 1024 * 1024;
@@ -29,21 +38,26 @@ const MAX_EXECUTION_STEPS: usize = 100_000;
 type Slot = Rc<RefCell<Value>>;
 type Locals = HashMap<String, Slot>;
 
-pub(crate) fn run(program: &Program, output: &mut impl Write) -> Result<(), Error> {
-    execute(program, Output::Batch(output))
+pub(crate) fn run(
+    program: &Program,
+    directory: &Path,
+    output: &mut impl Write,
+) -> Result<(), Error> {
+    execute(program, directory, Output::Batch(output))
 }
 
 pub(crate) fn run_console(
     program: &Program,
+    directory: &Path,
     backend: &mut impl ConsoleBackend,
 ) -> Result<ScreenBuffer, Error> {
     let mut console = Console::new(backend);
-    execute(program, Output::Console(&mut console))?;
+    execute(program, directory, Output::Console(&mut console))?;
     console.present(1)?;
     Ok(console.buffer)
 }
 
-fn execute(program: &Program, output: Output<'_, '_>) -> Result<(), Error> {
+fn execute(program: &Program, directory: &Path, output: Output<'_, '_>) -> Result<(), Error> {
     let mut runtime = Runtime {
         procedures: &program.procedures,
         output,
@@ -51,6 +65,13 @@ fn execute(program: &Program, output: Output<'_, '_>) -> Result<(), Error> {
         remaining_concat: MAX_CONCAT_BYTES,
         remaining_steps: MAX_EXECUTION_STEPS,
         active_expressions: 0,
+        arrays: Vec::new(),
+        array_slots: 0,
+        codeblocks: Vec::new(),
+        captured_slots: 0,
+        browses: Vec::new(),
+        columns: Vec::new(),
+        areas: WorkAreas::new(directory),
     };
     match &program.entry {
         Entry::Inline(body) => {
@@ -94,6 +115,13 @@ struct Runtime<'program, 'output, 'backend> {
     remaining_concat: usize,
     remaining_steps: usize,
     active_expressions: usize,
+    arrays: Vec<Vec<Value>>,
+    array_slots: usize,
+    codeblocks: Vec<Codeblock>,
+    captured_slots: usize,
+    browses: Vec<Browse>,
+    columns: Vec<Column>,
+    areas: WorkAreas,
 }
 
 impl Runtime<'_, '_, '_> {
@@ -127,24 +155,25 @@ impl Runtime<'_, '_, '_> {
         nesting: usize,
     ) -> Result<Value, Error> {
         let procedure = self.procedures.get(name);
-        let builtin = if procedure.is_none() {
-            Some(
-                Builtin::named(name)
-                    .ok_or_else(|| Error::new(line, format!("unknown procedure {name}")))?,
-            )
-        } else {
-            None
-        };
+        let builtin = Builtin::named(name);
+        if procedure.is_none() && builtin.is_none() && !language::extension(name) {
+            return Err(Error::new(line, format!("unknown procedure {name}")));
+        }
         let mut slots = Vec::with_capacity(arguments.len());
         for argument in arguments {
             let slot = match argument {
                 Argument::Value(expression) => Rc::new(RefCell::new(
                     self.evaluate(line, expression, locals, nesting)?,
                 )),
-                Argument::Reference(name) => locals
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| Error::new(line, format!("undeclared local {name}")))?,
+                Argument::Reference(name) => {
+                    if let Some(slot) = locals.get(name) {
+                        slot.clone()
+                    } else if let Some(value) = self.areas.field(line, None, name)? {
+                        Rc::new(RefCell::new(value))
+                    } else {
+                        return Err(Error::new(line, format!("undeclared local {name}")));
+                    }
+                }
                 Argument::Omitted => Rc::new(RefCell::new(Value::Nil)),
             };
             slots.push(slot);
@@ -156,7 +185,11 @@ impl Runtime<'_, '_, '_> {
                 .into_iter()
                 .map(|slot| slot.borrow().clone())
                 .collect();
-            builtin.unwrap().execute(line, &values, &mut self.output)
+            if let Some(builtin) = builtin {
+                builtin.execute(line, &values, &mut self.output)
+            } else {
+                self.extension(line, name, &values, nesting)
+            }
         }
     }
 
@@ -185,10 +218,51 @@ impl Runtime<'_, '_, '_> {
                 }
                 Command::Assign(name, expression) => {
                     let value = self.evaluate(line, expression, locals, nesting)?;
-                    let local = locals
-                        .get(name)
-                        .ok_or_else(|| Error::new(line, format!("undeclared local {name}")))?;
-                    *local.borrow_mut() = value;
+                    self.assign(line, name, value, locals, nesting)?;
+                }
+                Command::Evaluate(expression) => {
+                    self.evaluate(line, expression, locals, nesting)?;
+                }
+                Command::Database(command) => self.database(line, command, locals, nesting)?,
+                Command::For {
+                    name,
+                    start,
+                    end,
+                    step: increment,
+                    body,
+                } => {
+                    let start = self.evaluate(line, start, locals, nesting)?;
+                    let end = self.evaluate(line, end, locals, nesting)?;
+                    let increment = increment
+                        .as_ref()
+                        .map(|expr| self.evaluate(line, expr, locals, nesting))
+                        .transpose()?
+                        .unwrap_or(Value::Integer(1));
+                    let end = numeric(line, &end)?;
+                    let descending = numeric(line, &increment)? < 0.into();
+                    if numeric(line, &increment)? == 0.into() {
+                        return Err(Error::new(line, "FOR requires a nonzero STEP"));
+                    }
+                    numeric(line, &start)?;
+                    let slot = locals
+                        .entry(name.clone())
+                        .or_insert_with(|| Rc::new(RefCell::new(Value::Nil)))
+                        .clone();
+                    *slot.borrow_mut() = start;
+                    loop {
+                        step(line, &mut self.remaining_steps)?;
+                        let current = numeric(line, &slot.borrow())?;
+                        if (!descending && current > end) || (descending && current < end) {
+                            break;
+                        }
+                        match self.block(body, locals, nesting + 1)? {
+                            Flow::Continue | Flow::Loop => {}
+                            Flow::Exit => break,
+                            flow @ Flow::Return(_) => return Ok(flow),
+                        }
+                        let next = numeric_binary(line, Binary::Add, &slot.borrow(), &increment)?;
+                        *slot.borrow_mut() = next;
+                    }
                 }
                 Command::Print(newline, values) => {
                     let values = values
@@ -399,68 +473,150 @@ impl Runtime<'_, '_, '_> {
         step(line, &mut self.remaining_steps)?;
         match expression {
             Expression::Literal(value) => Ok(value.clone()),
-            Expression::Variable(name) => locals
-                .get(name)
-                .map(|slot| slot.borrow().clone())
-                .ok_or_else(|| Error::new(line, format!("undeclared local {name}"))),
+            Expression::Variable(name) => {
+                if let Some(slot) = locals.get(name) {
+                    Ok(slot.borrow().clone())
+                } else {
+                    self.areas
+                        .field(line, None, name)?
+                        .ok_or_else(|| Error::new(line, format!("undeclared local {name}")))
+                }
+            }
+            Expression::Field(alias, name) => self
+                .areas
+                .field(line, Some(alias), name)?
+                .ok_or_else(|| Error::new(line, format!("unknown field {name}"))),
+            Expression::Array(items) => {
+                let values = items
+                    .iter()
+                    .map(|item| self.evaluate(line, item, locals, nesting))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.new_array(line, values)
+            }
+            Expression::Subscript(array, index) => {
+                let array = self.evaluate(line, array, locals, nesting)?;
+                let index = self.evaluate(line, index, locals, nesting)?;
+                let (array, index) = self.subscript(line, &array, &index)?;
+                Ok(self.arrays[array][index].clone())
+            }
+            Expression::Block(parameters, expression) => {
+                self.new_codeblock(line, parameters, expression, locals)
+            }
+            Expression::Member(object, name, arguments) => {
+                let object = self.evaluate(line, object, locals, nesting)?;
+                let args = arguments
+                    .as_ref()
+                    .map(|arguments| {
+                        arguments
+                            .iter()
+                            .map(|arg| match arg {
+                                Argument::Value(expr) => self.evaluate(line, expr, locals, nesting),
+                                Argument::Omitted => Ok(Value::Nil),
+                                Argument::Reference(_) => {
+                                    unreachable!("method arguments are positional")
+                                }
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?;
+                self.browse_member(line, &object, name, args.as_deref(), nesting)
+            }
             Expression::Call(name, arguments) => {
                 self.invoke(line, name, arguments, locals, nesting)
             }
             Expression::Negate(value) => match self.evaluate(line, value, locals, nesting)? {
-                Value::Integer(value) => self.integer(line, value.checked_neg()),
-                _ => Err(Error::new(line, "unary minus requires an integer")),
+                Value::Integer(value) => integer(line, value.checked_neg()),
+                Value::Decimal(value) => decimal(line, value.negate()),
+                _ => Err(Error::new(line, "unary minus requires a numeric value")),
             },
             Expression::Binary(operator, left, right) => {
                 let left = self.evaluate(line, left, locals, nesting)?;
                 let right = self.evaluate(line, right, locals, nesting)?;
-                match (operator, left, right) {
-                    (Binary::Add, Value::Text(left), Value::Text(right)) => {
-                        let size = left.len() + right.len();
-                        if size > MAX_TEXT_BYTES {
-                            return Err(Error::new(line, "character value size limit exceeded"));
-                        }
-                        self.remaining_concat = self
-                            .remaining_concat
-                            .checked_sub(size)
-                            .ok_or_else(|| Error::new(line, "concatenation limit exceeded"))?;
-                        let mut value = Vec::with_capacity(size);
-                        value.extend_from_slice(&left);
-                        value.extend_from_slice(&right);
-                        Ok(Value::Text(Rc::from(value)))
-                    }
-                    (Binary::Add, Value::Integer(a), Value::Integer(b)) => {
-                        self.integer(line, a.checked_add(b))
-                    }
-                    (Binary::Subtract, Value::Integer(a), Value::Integer(b)) => {
-                        self.integer(line, a.checked_sub(b))
-                    }
-                    (Binary::Multiply, Value::Integer(a), Value::Integer(b)) => {
-                        self.integer(line, a.checked_mul(b))
-                    }
-                    (Binary::Less, Value::Integer(a), Value::Integer(b)) => {
-                        Ok(Value::Logical(a < b))
-                    }
-                    (Binary::Greater, Value::Integer(a), Value::Integer(b)) => {
-                        Ok(Value::Logical(a > b))
-                    }
-                    (Binary::Equal, Value::Integer(a), Value::Integer(b)) => {
-                        Ok(Value::Logical(a == b))
-                    }
-                    (Binary::Equal, Value::Text(a), Value::Text(b)) => Ok(Value::Logical(a == b)),
-                    (Binary::Equal, Value::Logical(a), Value::Logical(b)) => {
-                        Ok(Value::Logical(a == b))
-                    }
-                    _ => Err(Error::new(line, "unsupported operand types")),
+                if let (Binary::Add, Value::Text(left), Value::Text(right)) =
+                    (operator, &left, &right)
+                {
+                    self.remaining_concat = self
+                        .remaining_concat
+                        .checked_sub(left.len() + right.len())
+                        .ok_or_else(|| Error::new(line, "concatenation limit exceeded"))?;
                 }
+                binary(line, *operator, &left, &right)
             }
         }
     }
+}
 
-    fn integer(&self, line: usize, result: Option<i64>) -> Result<Value, Error> {
-        result
-            .map(Value::Integer)
-            .ok_or_else(|| Error::new(line, "integer overflow"))
+fn binary(line: usize, operator: Binary, left: &Value, right: &Value) -> Result<Value, Error> {
+    match (operator, left, right) {
+        (Binary::Add, Value::Text(left), Value::Text(right)) => {
+            if left.len() + right.len() > MAX_TEXT_BYTES {
+                return Err(Error::new(line, "character value size limit exceeded"));
+            }
+            let mut value = Vec::with_capacity(left.len() + right.len());
+            value.extend_from_slice(left);
+            value.extend_from_slice(right);
+            Ok(Value::Text(Rc::from(value)))
+        }
+        (Binary::Equal, Value::Nil, _) | (Binary::Equal, _, Value::Nil) => Ok(Value::Logical(
+            matches!((left, right), (Value::Nil, Value::Nil)),
+        )),
+        (Binary::Equal, Value::Text(a), Value::Text(b)) => Ok(Value::Logical(a == b)),
+        (Binary::Equal, Value::Logical(a), Value::Logical(b)) => Ok(Value::Logical(a == b)),
+        (operator, Value::Date(a), Value::Date(b)) => compare(line, operator, a.cmp(b)),
+        _ => numeric_binary(line, operator, left, right),
     }
+}
+
+fn numeric_binary(
+    line: usize,
+    operator: Binary,
+    left: &Value,
+    right: &Value,
+) -> Result<Value, Error> {
+    if let (Value::Integer(a), Value::Integer(b)) = (left, right) {
+        return match operator {
+            Binary::Add => integer(line, a.checked_add(*b)),
+            Binary::Subtract => integer(line, a.checked_sub(*b)),
+            Binary::Multiply => integer(line, a.checked_mul(*b)),
+            _ => compare(line, operator, a.cmp(b)),
+        };
+    }
+    let (Some(a), Some(b)) = (left.numeric(), right.numeric()) else {
+        return Err(Error::new(line, "unsupported operand types"));
+    };
+    match operator {
+        Binary::Add => decimal(line, a.add(b, false)),
+        Binary::Subtract => decimal(line, a.add(b, true)),
+        Binary::Multiply => decimal(line, a.multiply(b)),
+        _ => compare(line, operator, a.cmp(&b)),
+    }
+}
+
+fn compare(line: usize, operator: Binary, ordering: std::cmp::Ordering) -> Result<Value, Error> {
+    Ok(Value::Logical(match operator {
+        Binary::Equal => ordering.is_eq(),
+        Binary::Less => ordering.is_lt(),
+        Binary::Greater => ordering.is_gt(),
+        _ => return Err(Error::new(line, "unsupported operand types")),
+    }))
+}
+
+fn integer(line: usize, result: Option<i64>) -> Result<Value, Error> {
+    result
+        .map(Value::Integer)
+        .ok_or_else(|| Error::new(line, "integer overflow"))
+}
+
+fn decimal(line: usize, result: Option<Decimal>) -> Result<Value, Error> {
+    result
+        .map(Value::Decimal)
+        .ok_or_else(|| Error::new(line, "decimal overflow"))
+}
+
+fn numeric(line: usize, value: &Value) -> Result<Decimal, Error> {
+    value
+        .numeric()
+        .ok_or_else(|| Error::new(line, "expected a numeric value"))
 }
 
 fn step(line: usize, remaining: &mut usize) -> Result<(), Error> {
@@ -477,6 +633,12 @@ fn display(value: &Value) -> Cow<'_, [u8]> {
         Value::Logical(true) => Cow::Borrowed(b".T."),
         Value::Logical(false) => Cow::Borrowed(b".F."),
         Value::Nil => Cow::Borrowed(b"NIL"),
+        Value::Decimal(value) => Cow::Owned(value.to_string().into_bytes()),
+        Value::Date(value) => Cow::Borrowed(value),
+        Value::Array(_) => Cow::Borrowed(b"{...}"),
+        Value::Block(_) => Cow::Borrowed(b"{|| ...}"),
+        Value::Browse(_) => Cow::Borrowed(b"TBrowse"),
+        Value::Column(_) => Cow::Borrowed(b"TBColumn"),
     }
 }
 
@@ -490,6 +652,9 @@ fn text(line: usize, value: &Value) -> Result<&[u8], Error> {
 fn number(line: usize, value: &Value) -> Result<i64, Error> {
     match value {
         Value::Integer(number) => Ok(*number),
+        Value::Decimal(value) => value
+            .integer()
+            .ok_or_else(|| Error::new(line, "expected an integer value")),
         _ => Err(Error::new(line, "expected an integer value")),
     }
 }

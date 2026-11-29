@@ -6,7 +6,7 @@ use heritage_dos_console::{COLS, ROWS};
 
 use super::console::{Position, Rectangle};
 use super::picture::{Picture, change_case, format_number};
-use super::{MAX_TEXT_BYTES, Output, Value, number, text};
+use super::{MAX_TEXT_BYTES, Output, Value, number, numeric, text};
 use crate::Error;
 
 #[derive(Clone, Copy)]
@@ -169,7 +169,7 @@ impl Builtin {
             }
             Self::Len => Ok(Value::Integer(text(line, &args[0])?.len() as i64)),
             Self::Str => {
-                let value = number(line, &args[0])?;
+                let value = numeric(line, &args[0])?;
                 let width = optional(1)
                     .map(|value| size(line, value))
                     .transpose()?
@@ -178,7 +178,19 @@ impl Builtin {
                     .map(|value| size(line, value))
                     .transpose()?
                     .unwrap_or(0);
-                Ok(Value::Text(Rc::from(format_number(value, width, decimals))))
+                let bytes = if let Value::Integer(integer) = args[0] {
+                    format_number(integer, width, decimals)
+                } else {
+                    let digits = value.fixed(decimals);
+                    if digits.len() > width {
+                        vec![b'*'; width]
+                    } else {
+                        let mut bytes = vec![b' '; width - digits.len()];
+                        bytes.extend(digits.bytes());
+                        bytes
+                    }
+                };
+                Ok(Value::Text(Rc::from(bytes)))
             }
             Self::Val => parse_number(line, text(line, &args[0])?).map(Value::Integer),
             Self::Transform => {

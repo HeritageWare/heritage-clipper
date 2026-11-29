@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use heritage_clipper::{MAX_SOURCE_BYTES, run, run_console};
+use heritage_clipper::{MAX_SOURCE_BYTES, run_console_in, run_in};
 use heritage_dos_console::{CrosstermBackend, HeadlessBackend, parse_scripted_keys};
 
 const USAGE: &str = "Usage: heritage-clipper run <program.prg>\n       \
@@ -58,16 +58,20 @@ fn execute(mode: Mode<'_>, path: &Path) -> Result<(), Box<dyn Error>> {
         return Err("source size limit exceeded".into());
     }
     let source = std::str::from_utf8(&source)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     match mode {
-        Mode::Batch => run(source, &mut io::stdout().lock())?,
+        Mode::Batch => run_in(source, directory, &mut io::stdout().lock())?,
         Mode::Tui => {
-            run_console(source, &mut CrosstermBackend::enter()?)?;
+            run_console_in(source, directory, &mut CrosstermBackend::enter()?)?;
         }
         Mode::Headless(keys_path) => {
             let keys = load_keys(keys_path)
                 .map_err(|error| format!("{}: {error}", keys_path.display()))?;
             let mut backend = HeadlessBackend::with_keys(keys);
-            let buffer = run_console(source, &mut backend)?;
+            let buffer = run_console_in(source, directory, &mut backend)?;
             writeln!(io::stdout().lock(), "{}", buffer.render_snapshot())?;
         }
     }
