@@ -2,7 +2,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::super::storage::{MAX_FILE, Staged, Table, read, with_extension};
-use super::{Error, Range, Runtime, Selection, Test, TransferFormat, Value};
+use super::{Condition, Error, Range, Runtime, Selection, TransferFormat, Value};
 use crate::runtime::Decimal;
 use crate::runtime::date::Date;
 
@@ -12,7 +12,7 @@ impl Runtime<'_, '_, '_> {
         line: usize,
         path: &Path,
         format: &TransferFormat,
-        condition: Option<Test>,
+        condition: Option<Condition>,
         nesting: usize,
     ) -> Result<(), Error> {
         let dbf = matches!(format, TransferFormat::Dbf);
@@ -68,7 +68,7 @@ impl Runtime<'_, '_, '_> {
         line: usize,
         path: &Path,
         format: &TransferFormat,
-        condition: Option<Test>,
+        condition: Option<Condition>,
         nesting: usize,
     ) -> Result<(), Error> {
         let area = self.areas.active(line)?;

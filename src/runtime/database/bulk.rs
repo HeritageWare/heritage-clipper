@@ -12,15 +12,9 @@ mod transfer;
 
 #[derive(Clone)]
 pub(super) struct Selection {
-    condition: Option<Test>,
-    stop: Option<Test>,
+    condition: Option<Condition>,
+    stop: Option<Condition>,
     range: Range,
-}
-
-#[derive(Clone)]
-enum Test {
-    Expression(Condition),
-    Block(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -36,10 +30,10 @@ impl Runtime<'_, '_, '_> {
         &mut self,
         line: usize,
         key: &Value,
+        soft: bool,
         nesting: usize,
     ) -> Result<(), Error> {
         let hide_deleted = self.areas.hide_deleted;
-        let soft = self.areas.soft_seek;
         let area = self.areas.active_mut(line)?;
         let Some(filter) = area.filter.clone() else {
             return area.seek(line, key, hide_deleted, soft);
@@ -47,7 +41,7 @@ impl Runtime<'_, '_, '_> {
         let candidates: Vec<_> = area.seek_candidates(line, key, soft)?.collect();
         let bof = area.visible(hide_deleted).next().is_none();
         for (record, matched) in candidates {
-            if self.record_passes(line, record, &filter, nesting)? {
+            if self.record_passes(line, record, &filter.condition, nesting)? {
                 return self.scanned_position(line, Some(record), false, matched);
             }
         }
@@ -68,7 +62,7 @@ impl Runtime<'_, '_, '_> {
         for offset in 0..count {
             let ordinal = if bottom { count - 1 - offset } else { offset };
             let record = self.areas.active(line)?.ordered_record(ordinal);
-            if self.record_passes(line, record, &filter, nesting)? {
+            if self.record_passes(line, record, &filter.condition, nesting)? {
                 return Ok(());
             }
         }
@@ -101,7 +95,7 @@ impl Runtime<'_, '_, '_> {
                 position - 1 - offset
             };
             let record = self.areas.active(line)?.ordered_record(ordinal);
-            if self.record_passes(line, record, &filter, nesting)? {
+            if self.record_passes(line, record, &filter.condition, nesting)? {
                 distance -= 1;
                 if distance == 0 {
                     return Ok(());
@@ -129,15 +123,20 @@ impl Runtime<'_, '_, '_> {
         }
         self.scanned_position(line, Some(record), false, false)?;
         self.sync_relations(line, nesting)?;
-        self.test_record(line, &Test::Expression(condition.clone()), nesting)
+        self.test_record(line, condition, nesting)
     }
 
-    fn test_record(&mut self, line: usize, test: &Test, nesting: usize) -> Result<bool, Error> {
-        let result = self.in_record_scope(|runtime| match test {
-            Test::Expression(condition) => {
-                runtime.evaluate(line, &condition.expression, &condition.locals, nesting)
+    fn test_record(
+        &mut self,
+        line: usize,
+        condition: &Condition,
+        nesting: usize,
+    ) -> Result<bool, Error> {
+        let result = self.in_record_scope(|runtime| match condition {
+            Condition::Expression { expression, locals } => {
+                runtime.evaluate(line, expression, locals, nesting)
             }
-            Test::Block(block) => runtime.evaluate_block(line, *block, &[], nesting),
+            Condition::Block(block) => runtime.evaluate_block(line, *block, &[], nesting),
         })?;
         logical(line, &result)
     }
@@ -185,7 +184,7 @@ impl Runtime<'_, '_, '_> {
             ScopeRange::Next(expression) => Range::Next(value(expression)?.max(0) as usize),
             ScopeRange::Record(expression) => Range::Record(value(expression)?),
         };
-        let condition = |expression| Test::Expression(Condition::capture(expression, locals));
+        let condition = |expression| Condition::capture(expression, locals);
         Ok(Selection {
             condition: scope.condition.as_ref().map(condition),
             stop: scope.stop.as_ref().map(condition),
@@ -202,7 +201,7 @@ impl Runtime<'_, '_, '_> {
         mut visit: impl FnMut(&mut Self, usize) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
         let area = self.areas.active(line)?;
-        let filter = area.filter.clone().map(Test::Expression);
+        let filter = area.filter.as_ref().map(|filter| filter.condition.clone());
         let record_count = area.table.records.len();
         let original_bof = area.bof;
         let records: Vec<_> = match selection.range {
@@ -302,7 +301,7 @@ impl Runtime<'_, '_, '_> {
         let optional = |at| args.get(at).filter(|value| !matches!(value, Value::Nil));
         let test = |at| {
             optional(at)
-                .map(|value| block_id(line, value).map(Test::Block))
+                .map(|value| block_id(line, value).map(Condition::Block))
                 .transpose()
         };
         let condition = test(1)?;
@@ -450,7 +449,7 @@ impl Runtime<'_, '_, '_> {
                 )?;
                 let condition = condition
                     .as_ref()
-                    .map(|expr| Test::Expression(Condition::capture(expr, locals)));
+                    .map(|expr| Condition::capture(expr, locals));
                 if *append {
                     self.append_from(line, &filename, format, condition, nesting)
                 } else {

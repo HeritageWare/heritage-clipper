@@ -12,10 +12,12 @@ use super::language::arity;
 use super::{Locals, Runtime, Value, number};
 
 mod bulk;
+mod functions;
 mod index;
 mod schema;
 mod storage;
 
+pub(super) use functions::DatabaseFunction;
 use index::Index;
 use storage::{Table, with_extension};
 
@@ -37,29 +39,45 @@ pub(super) struct WorkAreas {
 struct Area {
     alias: String,
     table: Table,
+    mode: OpenMode,
     record: Option<usize>,
     bof: bool,
     found: bool,
     indexes: Vec<Index>,
     order: usize,
     relation: Option<Relation>,
-    filter: Option<Condition>,
+    filter: Option<Filter>,
     locate: Option<bulk::Selection>,
 }
 
 #[derive(Clone)]
-struct Condition {
-    expression: Rc<Expression>,
-    locals: Rc<Locals>,
+struct Filter {
+    condition: Condition,
+    description: Rc<[u8]>,
+}
+
+#[derive(Clone)]
+enum Condition {
+    Expression {
+        expression: Rc<Expression>,
+        locals: Rc<Locals>,
+    },
+    Block(usize),
 }
 
 impl Condition {
     fn capture(expression: &Expression, locals: &Locals) -> Self {
-        Self {
+        Self::Expression {
             expression: Rc::new(expression.clone()),
             locals: Rc::new(locals.clone()),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct OpenMode {
+    shared: bool,
+    read_only: bool,
 }
 
 #[derive(Clone)]
@@ -94,9 +112,10 @@ impl WorkAreas {
     fn open(
         &mut self,
         line: usize,
-        name: &str,
+        name: &[u8],
         alias: Option<&str>,
         new: bool,
+        mode: OpenMode,
     ) -> Result<(), Error> {
         let area = if new {
             self.areas
@@ -106,9 +125,20 @@ impl WorkAreas {
         } else {
             self.current
         };
-        let path = self.path(line, name.as_bytes(), "dbf")?;
+        let path = self.path(line, name, "dbf")?;
         let path = fs::canonicalize(&path)
             .map_err(|error| Error::new(line, format!("{}: {error}", path.display())))?;
+        if self.areas.iter().enumerate().any(|(id, other)| {
+            id != area
+                && other.as_ref().is_some_and(|other| {
+                    other.table.path == path && !(other.mode.shared && mode.shared)
+                })
+        }) {
+            return Err(Error::new(
+                line,
+                "table is already open with incompatible sharing",
+            ));
+        }
         let alias = alias.map(str::to_owned).unwrap_or_else(|| {
             path.file_stem()
                 .and_then(|name| name.to_str())
@@ -124,6 +154,7 @@ impl WorkAreas {
         let mut opened = Area {
             alias,
             table: Table::open(line, path)?,
+            mode,
             record: None,
             bof: true,
             found: false,
@@ -147,6 +178,11 @@ impl WorkAreas {
                 area.relation = None;
             }
         }
+    }
+
+    fn close_all(&mut self) {
+        self.areas.fill_with(|| None);
+        self.current = 0;
     }
 
     pub(super) fn check_mutation(&self, line: usize) -> Result<(), Error> {
@@ -433,7 +469,7 @@ impl WorkAreas {
             }
             indexes.push(index);
         }
-        if !stale.is_empty() {
+        if !stale.is_empty() && !area.mode.read_only {
             let _lock = area.table.lock_unchanged(line)?;
             let replacements = stale
                 .into_iter()
@@ -449,6 +485,7 @@ impl WorkAreas {
     fn create_index(&mut self, line: usize, name: &str, expression: &str) -> Result<(), Error> {
         let path = self.path(line, name.as_bytes(), "ntx")?;
         let area = self.active(line)?;
+        area.check_writable(line)?;
         let index = Index::build(line, &area.table, &area.alias, expression, path)?;
         let _lock = area.table.lock_unchanged(line)?;
         index.stage(line)?.commit(line)?;
@@ -472,6 +509,31 @@ impl WorkAreas {
             .ok()
             .filter(|order| *order <= area.indexes.len())
             .ok_or_else(|| Error::new(line, "NTX order number out of range"))?;
+        Ok(())
+    }
+
+    fn append(&mut self, line: usize) -> Result<(), Error> {
+        let area = self.active_mut(line)?;
+        area.check_writable(line)?;
+        let mut updated = area.table.clone();
+        let record = updated.append(line)?;
+        area.save(line, updated)?;
+        area.record = Some(record);
+        area.bof = false;
+        area.found = false;
+        Ok(())
+    }
+
+    fn mark_deleted(&mut self, line: usize, deleted: bool) -> Result<(), Error> {
+        let area = self.active_mut(line)?;
+        area.check_writable(line)?;
+        if let Some(record) = area.record
+            && area.deleted(record) != deleted
+        {
+            let mut updated = area.table.clone();
+            updated.records[record][0] = if deleted { b'*' } else { b' ' };
+            area.save(line, updated)?;
+        }
         Ok(())
     }
 
@@ -553,6 +615,13 @@ impl WorkAreas {
 }
 
 impl Area {
+    fn check_writable(&self, line: usize) -> Result<(), Error> {
+        if self.mode.read_only {
+            return Err(Error::new(line, "table is open read-only"));
+        }
+        Ok(())
+    }
+
     fn deleted(&self, record: usize) -> bool {
         self.table.records[record][0] == b'*'
     }
@@ -631,6 +700,7 @@ impl Area {
     }
 
     fn save(&mut self, line: usize, updated: Table) -> Result<(), Error> {
+        self.check_writable(line)?;
         let _lock = self.table.lock_unchanged(line)?;
         let indexes = self
             .indexes
@@ -701,13 +771,7 @@ impl Runtime<'_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn database(
-        &mut self,
-        line: usize,
-        command: &DatabaseCommand,
-        locals: &mut Locals,
-        nesting: usize,
-    ) -> Result<(), Error> {
+    fn check_database_command(&self, line: usize, changes_scope: bool) -> Result<(), Error> {
         self.areas.check_mutation(line)?;
         if self.areas.preview.is_some() {
             return Err(Error::new(
@@ -715,22 +779,41 @@ impl Runtime<'_, '_, '_> {
                 "database command inside a REPLACE expression",
             ));
         }
-        if self.areas.evaluating_dbeval
-            && !matches!(
-                command,
-                DatabaseCommand::Replace(_) | DatabaseCommand::MarkDeleted(_)
-            )
-        {
+        if self.areas.evaluating_dbeval && changes_scope {
             return Err(Error::new(
                 line,
                 "database command changes the record scope inside DBEVAL",
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn database(
+        &mut self,
+        line: usize,
+        command: &DatabaseCommand,
+        locals: &mut Locals,
+        nesting: usize,
+    ) -> Result<(), Error> {
+        self.check_database_command(
+            line,
+            !matches!(
+                command,
+                DatabaseCommand::Replace(_) | DatabaseCommand::MarkDeleted(_)
+            ),
+        )?;
         match command {
             DatabaseCommand::Use(None) => self.areas.close(self.areas.current),
-            DatabaseCommand::Use(Some((path, alias, new))) => {
-                self.areas.open(line, path, alias.as_deref(), *new)?
-            }
+            DatabaseCommand::Use(Some((path, alias, new))) => self.areas.open(
+                line,
+                path.as_bytes(),
+                alias.as_deref(),
+                *new,
+                OpenMode {
+                    shared: true,
+                    read_only: false,
+                },
+            )?,
             DatabaseCommand::Select(expr) => {
                 let value = match expr {
                     Expression::Variable(alias)
@@ -745,11 +828,12 @@ impl Runtime<'_, '_, '_> {
             }
             DatabaseCommand::SetDeleted(hide) => self.areas.hide_deleted = *hide,
             DatabaseCommand::SetSoftSeek(enabled) => self.areas.soft_seek = *enabled,
-            DatabaseCommand::SetFilter(expression) => {
+            DatabaseCommand::SetFilter(filter) => {
                 let area = self.areas.active_mut(line)?;
-                area.filter = expression
-                    .as_ref()
-                    .map(|expression| Condition::capture(expression, locals));
+                area.filter = filter.as_ref().map(|(expression, source)| Filter {
+                    condition: Condition::capture(expression, locals),
+                    description: Rc::from(source.as_bytes()),
+                });
             }
             DatabaseCommand::Navigate(navigation) => {
                 match navigation {
@@ -774,27 +858,14 @@ impl Runtime<'_, '_, '_> {
                 self.sync_relations(line, nesting)?;
             }
             DatabaseCommand::Append => {
-                let area = self.areas.active_mut(line)?;
-                let mut updated = area.table.clone();
-                let record = updated.append(line)?;
-                area.save(line, updated)?;
-                area.record = Some(record);
-                area.bof = false;
-                area.found = false;
+                self.areas.append(line)?;
                 self.sync_relations(line, nesting)?;
             }
             DatabaseCommand::Replace(fields) => {
                 self.replace_fields(line, fields, locals, nesting)?
             }
             DatabaseCommand::MarkDeleted(deleted) => {
-                let area = self.areas.active_mut(line)?;
-                if let Some(record) = area.record
-                    && area.deleted(record) != *deleted
-                {
-                    let mut updated = area.table.clone();
-                    updated.records[record][0] = if *deleted { b'*' } else { b' ' };
-                    area.save(line, updated)?;
-                }
+                self.areas.mark_deleted(line, *deleted)?;
             }
             DatabaseCommand::Index(expression, path) => {
                 self.areas.create_index(line, path, expression)?;
@@ -817,7 +888,7 @@ impl Runtime<'_, '_, '_> {
             }
             DatabaseCommand::Seek(expression) => {
                 let key = self.evaluate(line, expression, locals, nesting)?;
-                self.filtered_seek(line, &key, nesting)?;
+                self.filtered_seek(line, &key, self.areas.soft_seek, nesting)?;
                 self.sync_relations(line, nesting)?;
             }
             _ => self.bulk_command(line, command, locals, nesting)?,

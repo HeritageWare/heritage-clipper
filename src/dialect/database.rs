@@ -11,7 +11,7 @@ pub(crate) enum DatabaseCommand {
     Navigate(Navigation),
     SetDeleted(bool),
     SetSoftSeek(bool),
-    SetFilter(Option<Expression>),
+    SetFilter(Option<(Expression, String)>),
     Append,
     Transfer {
         append: bool,
@@ -214,11 +214,7 @@ impl Cursor<'_> {
         } else if leading(tokens, "INDEX") && self.take_word("ON") {
             let start = self.position;
             self.expression(0, 0)?;
-            let expression = tokens[start..self.position]
-                .iter()
-                .map(token_source)
-                .collect::<Vec<_>>()
-                .join(" ");
+            let expression = expression_source(&tokens[start..self.position]);
             self.require_word("TO")?;
             Index(expression, self.filename(&[])?)
         } else if leading(tokens, "SET") && self.take_word("DELETED") {
@@ -227,11 +223,13 @@ impl Cursor<'_> {
             SetSoftSeek(self.toggle()?)
         } else if leading(tokens, "SET") && self.take_word("FILTER") {
             self.require_word("TO")?;
-            SetFilter(
-                (self.position < tokens.len())
-                    .then(|| self.expression(0, 0))
-                    .transpose()?,
-            )
+            SetFilter(if self.position == tokens.len() {
+                None
+            } else {
+                let start = self.position;
+                let condition = self.expression(0, 0)?;
+                Some((condition, expression_source(&tokens[start..self.position])))
+            })
         } else if leading(tokens, "SET") && self.take_word("INDEX") {
             self.require_word("TO")?;
             let mut paths = Vec::new();
@@ -403,6 +401,14 @@ pub(crate) fn parse_index_expression(source: &str, line: usize) -> Result<Expres
     let expression = cursor.expression(0, 0)?;
     cursor.finish()?;
     Ok(expression)
+}
+
+fn expression_source(tokens: &[Token<'_>]) -> String {
+    tokens
+        .iter()
+        .map(token_source)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn token_source(token: &Token<'_>) -> String {

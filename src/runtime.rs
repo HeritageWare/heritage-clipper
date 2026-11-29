@@ -29,7 +29,7 @@ mod stdlib;
 use builtins::Builtin;
 use console::{Console, Position, Rectangle};
 use controls::{Browse, Column};
-use database::WorkAreas;
+use database::{DatabaseFunction, WorkAreas};
 use date::DateSettings;
 use debugger::Debugger;
 use language::Codeblock;
@@ -176,7 +176,12 @@ impl Runtime<'_, '_, '_> {
     ) -> Result<Value, Error> {
         let procedure = self.procedures.get(name);
         let builtin = Builtin::named(name);
-        if procedure.is_none() && builtin.is_none() && !language::extension(name) {
+        let database = DatabaseFunction::named(name);
+        if procedure.is_none()
+            && builtin.is_none()
+            && database.is_none()
+            && !language::extension(name)
+        {
             return Err(Error::new(line, format!("unknown procedure {name}")));
         }
         if procedure.is_none() && matches!(name, "IIF" | "IF") {
@@ -225,6 +230,8 @@ impl Runtime<'_, '_, '_> {
                 .collect();
             if let Some(builtin) = builtin {
                 builtin.execute(line, &values, &mut self.output, self.dates)
+            } else if let Some(database) = database {
+                self.database_function(line, database, &values, nesting)
             } else if name == "ALTD" {
                 language::arity(line, &values, 0, 0)?;
                 if self.debugger.as_ref().is_some_and(Debugger::stops_at_altd) {

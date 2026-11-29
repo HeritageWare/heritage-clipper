@@ -234,6 +234,33 @@ impl<'backend> Console<'backend> {
         self.buffer.set_cursor(0, 0);
     }
 
+    pub fn scroll(&mut self, rect: Rectangle, vertical: i64, horizontal: i64) {
+        let Rectangle { start, end } = rect;
+        if vertical == 0 && horizontal == 0 {
+            self.buffer
+                .clear_region(start.row, start.col, end.row, end.col, self.colors.standard);
+            return;
+        }
+
+        let previous = self.buffer.clone();
+        let rows = start.row as i64..=end.row as i64;
+        let cols = start.col as i64..=end.col as i64;
+        for row in rows.clone() {
+            for col in cols.clone() {
+                let source_row = row.saturating_add(vertical);
+                let source_col = col.saturating_add(horizontal);
+                let source = if rows.contains(&source_row) && cols.contains(&source_col) {
+                    previous.cell(source_row as usize, source_col as usize)
+                } else {
+                    None
+                };
+                let (byte, attr) =
+                    source.map_or((b' ', self.colors.standard), |cell| (cell.ch, cell.attr));
+                self.buffer.set_cell(row as usize, col as usize, byte, attr);
+            }
+        }
+    }
+
     pub fn control_row(&mut self, rectangle: &Rectangle, row: usize, bytes: &[u8], selected: bool) {
         let attr = if selected {
             self.colors.enhanced
@@ -499,5 +526,24 @@ mod tests {
         assert_eq!(console.colors.standard, Attr::from_dos_byte(0x14));
         assert_eq!(console.colors.enhanced, Attr::from_dos_byte(0x1f));
         assert_eq!(console.colors.unselected, Some(Attr::from_dos_byte(0x63)));
+    }
+
+    #[test]
+    fn oversized_scroll_clears_only_the_region_and_preserves_the_cursor() {
+        let mut backend = heritage_dos_console::HeadlessBackend::new();
+        let mut console = Console::new(&mut backend);
+        let rect = Rectangle {
+            start: Position { row: 0, col: 0 },
+            end: Position { row: 1, col: 1 },
+        };
+        let original = Attr::from_dos_byte(0x1f);
+        console.buffer.clear(original);
+        console.buffer.set_cursor(1, 1);
+        console.buffer.set_cursor_visible(false);
+        console.scroll(rect, i64::MIN, i64::MAX);
+        let cleared = console.buffer.cell(1, 1).unwrap();
+        assert_eq!((cleared.ch, cleared.attr), (b' ', console.colors.standard));
+        assert_eq!(console.buffer.cell(0, 2).unwrap().attr, original);
+        assert_eq!(console.buffer.cursor(), (1, 1, false));
     }
 }

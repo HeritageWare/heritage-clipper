@@ -113,6 +113,13 @@ impl KeySpec {
 }
 
 impl Index {
+    pub fn name(&self) -> &str {
+        self.path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+    }
+
     pub fn build(
         line: usize,
         table: &Table,

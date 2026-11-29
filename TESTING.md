@@ -88,3 +88,13 @@ cargo test --locked --test stage_5g
 Headless tests check menu choices and message placement, alert highlighting and screen restoration, and byte-exact CP437 screen rectangles. Database tests cover comparison settings, seeks through deleted or filtered keys, schema creation and reopen, and ordinal field writes that refresh attached indexes.
 
 Stage 5G uses independently authored, synthetic fixtures under Apache-2.0 and carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. Published CA-Clipper 5.3 documentation guides overlapping behavior. [PROMPT](https://harbour.github.io/doc/clc53.html#at-prompt-cmd) · [MENU TO](https://harbour.github.io/doc/clc53.html#menu-to-cmd) · [Alert()](https://harbour.github.io/doc/clc53.html#alert) · [SaveScreen()](https://harbour.github.io/doc/clc53.html#savescreen) · [SET EXACT](https://harbour.github.io/doc/clc53.html#set-exact-cmd) · [SET SOFTSEEK](https://harbour.github.io/doc/clc53.html#set-softseek-cmd) · [dbCreate()](https://harbour.github.io/doc/clc53.html#dbcreate) · [dbStruct()](https://harbour.github.io/doc/clc53.html#dbstruct)
+
+## Stage 6G checks
+
+```sh
+cargo test --locked --test stage_6g
+```
+
+Console tests inspect cursor coordinates, CP437 bytes, temporary color overrides, and screen attributes after scrolling in both axes. Database tests cover work-area reuse, sharing and read-only flags, record navigation and relations, indexed seeks, persisted mutations, order focus, and codeblock filters and evaluation scopes.
+
+Stage 6G uses independently authored, synthetic fixtures under Apache-2.0 and carries `implemented-unverified` evidence for CA-Clipper 5.2e DOS. Published CA-Clipper 5.3 documentation guides overlapping behavior. [SetPos()](https://harbour.github.io/doc/clc53.html#setpos) · [DevOut()](https://harbour.github.io/doc/clc53.html#devout) · [Scroll()](https://harbour.github.io/doc/clc53.html#scroll) · [dbUseArea()](https://harbour.github.io/doc/clc53.html#dbusearea) · [dbSeek()](https://harbour.github.io/doc/clc53.html#dbseek) · [dbSetFilter()](https://harbour.github.io/doc/clc53.html#dbsetfilter) · [dbEval()](https://harbour.github.io/doc/clc53.html#dbeval) · [ordSetFocus()](https://harbour.github.io/doc/clc53.html#ordsetfocus)

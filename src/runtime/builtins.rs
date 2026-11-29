@@ -7,7 +7,7 @@ use heritage_dos_console::{COLS, ROWS};
 use super::console::{Position, Rectangle};
 use super::date::DateSettings;
 use super::picture::{Picture, change_case, format_number};
-use super::{MAX_TEXT_BYTES, Output, Value, number, numeric, text};
+use super::{MAX_TEXT_BYTES, Output, Value, display, number, numeric, text};
 use crate::Error;
 
 #[derive(Clone, Copy)]
@@ -21,6 +21,10 @@ pub(super) enum Builtin {
     Col,
     MaxRow,
     MaxCol,
+    SetPos,
+    DevPos,
+    DevOut,
+    Scroll,
     PadR,
     AllTrim,
     Trim,
@@ -44,6 +48,10 @@ impl Builtin {
             "COL" => Self::Col,
             "MAXROW" => Self::MaxRow,
             "MAXCOL" => Self::MaxCol,
+            "SETPOS" => Self::SetPos,
+            "DEVPOS" => Self::DevPos,
+            "DEVOUT" => Self::DevOut,
+            "SCROLL" => Self::Scroll,
             "PADR" => Self::PadR,
             "ALLTRIM" => Self::AllTrim,
             "TRIM" => Self::Trim,
@@ -61,11 +69,13 @@ impl Builtin {
         match self {
             Self::SetColor | Self::Inkey | Self::SetCursor => 0..=1,
             Self::MaxCol | Self::MaxRow | Self::Col | Self::Row => 0..=0,
+            Self::SetPos | Self::DevPos | Self::Transform => 2..=2,
+            Self::DevOut => 1..=2,
+            Self::Scroll => 0..=6,
             Self::SaveScreen => 4..=4,
             Self::RestScreen => 5..=5,
             Self::PadR => 2..=3,
             Self::Str => 1..=3,
-            Self::Transform => 2..=2,
             _ => 1..=1,
         }
     }
@@ -130,6 +140,61 @@ impl Builtin {
             }
             Self::MaxRow => Ok(Value::Integer(ROWS as i64 - 1)),
             Self::MaxCol => Ok(Value::Integer(COLS as i64 - 1)),
+            Self::SetPos | Self::DevPos => {
+                let position = Position::new(line, &args[0], &args[1])?;
+                output
+                    .console(line)?
+                    .buffer
+                    .set_cursor(position.row, position.col);
+                Ok(if matches!(self, Self::SetPos) {
+                    args[0].clone()
+                } else {
+                    Value::Nil
+                })
+            }
+            Self::DevOut => {
+                let color = optional(1).map(|value| text(line, value)).transpose()?;
+                let console = output.console(line)?;
+                let (row, col, _) = console.buffer.cursor();
+                console.say(
+                    line,
+                    Position {
+                        row: usize::from(row),
+                        col: usize::from(col),
+                    },
+                    &display(&args[0], dates),
+                    color,
+                )?;
+                Ok(Value::Nil)
+            }
+            Self::Scroll => {
+                let argument = |index, default| {
+                    optional(index).map_or(Ok(default), |value| number(line, value))
+                };
+                let top = argument(0, 0)?.max(0);
+                let left = argument(1, 0)?.max(0);
+                let bottom = argument(2, ROWS as i64 - 1)?.min(ROWS as i64 - 1);
+                let right = argument(3, COLS as i64 - 1)?.min(COLS as i64 - 1);
+                let (vertical, horizontal) = (argument(4, 0)?, argument(5, 0)?);
+                let console = output.console(line)?;
+                if top <= bottom && left <= right {
+                    console.scroll(
+                        Rectangle {
+                            start: Position {
+                                row: top as usize,
+                                col: left as usize,
+                            },
+                            end: Position {
+                                row: bottom as usize,
+                                col: right as usize,
+                            },
+                        },
+                        vertical,
+                        horizontal,
+                    );
+                }
+                Ok(Value::Nil)
+            }
             Self::PadR => {
                 let source = text(line, &args[0])?;
                 let width = size(line, &args[1])?;
