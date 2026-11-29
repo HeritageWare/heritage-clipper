@@ -13,7 +13,7 @@ const MAX_PROCEDURE_ARGUMENTS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Value {
-    Text(Rc<str>),
+    Text(Rc<[u8]>),
     Integer(i64),
     Logical(bool),
     Nil,
@@ -44,8 +44,52 @@ pub(crate) enum Command {
     Assign(String, Expression),
     Print(bool, Vec<Expression>),
     If(Expression, Vec<Statement>, Vec<Statement>),
+    While(Expression, Vec<Statement>),
+    Exit,
+    Loop,
+    Screen(Box<ScreenCommand>),
     Call(String, Vec<Argument>),
     Return(Option<Expression>),
+}
+
+#[derive(Debug)]
+pub(crate) enum ScreenCommand {
+    Position {
+        row: Expression,
+        col: Expression,
+        say: Option<Say>,
+        get: Option<Get>,
+    },
+    Box {
+        top: Expression,
+        left: Expression,
+        bottom: Expression,
+        right: Expression,
+        frame: BoxFrame,
+    },
+    Clear,
+    Read,
+    Cursor(bool),
+}
+
+#[derive(Debug)]
+pub(crate) struct Say {
+    pub value: Expression,
+    pub color: Option<Expression>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Get {
+    pub name: String,
+    pub picture: Option<Expression>,
+    pub color: Option<Expression>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BoxFrame {
+    Single,
+    Double,
+    Custom(Expression),
 }
 
 #[derive(Debug)]
@@ -133,7 +177,7 @@ fn routine_body(
     position: &mut usize,
     parameters: &[String],
 ) -> Result<Vec<Statement>, Error> {
-    let body = block(lines, position, 0)?;
+    let body = block(lines, position, 0, false)?;
     let mut names: HashSet<_> = parameters.iter().map(String::as_str).collect();
     for statement in &body {
         let Command::Local(declarations) = &statement.command else {
@@ -197,10 +241,17 @@ fn block(
     lines: &[(usize, Vec<Token<'_>>)],
     position: &mut usize,
     depth: usize,
+    in_loop: bool,
 ) -> Result<Vec<Statement>, Error> {
     let mut statements = Vec::new();
     while let Some((line, tokens)) = lines.get(*position) {
-        if leading(tokens, "ELSE") || leading(tokens, "ENDIF") || declaration(tokens) {
+        if leading(tokens, "ELSE")
+            || leading(tokens, "ENDIF")
+            || (in_loop
+                && leading(tokens, "ENDDO")
+                && !matches!(tokens.get(1), Some(Token::Assign | Token::Open)))
+            || declaration(tokens)
+        {
             break;
         }
         *position += 1;
@@ -215,9 +266,9 @@ fn block(
             }
             let condition = cursor.expression(0, 0)?;
             cursor.finish()?;
-            let yes = block(lines, position, depth + 1)?;
+            let yes = block(lines, position, depth + 1, in_loop)?;
             let no = if consume(lines, position, "ELSE")? {
-                block(lines, position, depth + 1)?
+                block(lines, position, depth + 1, in_loop)?
             } else {
                 Vec::new()
             };
@@ -225,6 +276,33 @@ fn block(
                 return Err(Error::new(*line, "IF requires ENDIF"));
             }
             Command::If(condition, yes, no)
+        } else if leading(tokens, "DO")
+            && leading(&tokens[1..], "WHILE")
+            && tokens.len() > 2
+            && !leading(&tokens[2..], "WITH")
+        {
+            if depth == MAX_NESTING {
+                return Err(Error::new(*line, "statement nesting limit exceeded"));
+            }
+            cursor.position += 1;
+            let condition = cursor.expression(0, 0)?;
+            cursor.finish()?;
+            let body = block(lines, position, depth + 1, true)?;
+            if !consume(lines, position, "ENDDO")? {
+                return Err(Error::new(*line, "DO WHILE requires ENDDO"));
+            }
+            Command::While(condition, body)
+        } else if tokens.len() == 1 && (leading(tokens, "EXIT") || leading(tokens, "LOOP")) {
+            if !in_loop {
+                return Err(Error::new(*line, "EXIT and LOOP require DO WHILE"));
+            }
+            if leading(tokens, "EXIT") {
+                Command::Exit
+            } else {
+                Command::Loop
+            }
+        } else if let Some(screen) = cursor.screen_command()? {
+            Command::Screen(Box::new(screen))
         } else if leading(tokens, "LOCAL") {
             if depth != 0
                 || statements.last().is_some_and(|statement: &Statement| {
@@ -325,6 +403,96 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
+    fn screen_command(&mut self) -> Result<Option<ScreenCommand>, Error> {
+        let tokens = self.tokens;
+        let command = match tokens {
+            [Token::At, ..] => self.at_command()?,
+            [Token::Word(word)] if word.eq_ignore_ascii_case("CLS") => ScreenCommand::Clear,
+            [Token::Word(word)] if word.eq_ignore_ascii_case("READ") => ScreenCommand::Read,
+            tokens if leading(tokens, "CLEAR") && self.take_word("SCREEN") => ScreenCommand::Clear,
+            tokens if leading(tokens, "SET") && self.take_word("CURSOR") => {
+                if self.take_word("ON") {
+                    ScreenCommand::Cursor(true)
+                } else if self.take_word("OFF") {
+                    ScreenCommand::Cursor(false)
+                } else {
+                    return Err(Error::new(self.line, "SET CURSOR requires ON or OFF"));
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(command))
+    }
+
+    fn at_command(&mut self) -> Result<ScreenCommand, Error> {
+        let (row, col) = self.coordinate_pair()?;
+        if self.take_word("TO") {
+            let (bottom, right) = self.coordinate_pair()?;
+            let frame = if self.take_word("DOUBLE") {
+                BoxFrame::Double
+            } else {
+                BoxFrame::Single
+            };
+            return Ok(ScreenCommand::Box {
+                top: row,
+                left: col,
+                bottom,
+                right,
+                frame,
+            });
+        }
+        if self.take(&Token::Comma) {
+            let (bottom, right) = self.coordinate_pair()?;
+            if !self.take_word("BOX") {
+                return Err(Error::new(self.line, "expected BOX after coordinates"));
+            }
+            return Ok(ScreenCommand::Box {
+                top: row,
+                left: col,
+                bottom,
+                right,
+                frame: BoxFrame::Custom(self.expression(0, 0)?),
+            });
+        }
+        let say = if self.take_word("SAY") {
+            let value = self.expression(0, 0)?;
+            let color = self.optional_clause("COLOR")?;
+            Some(Say { value, color })
+        } else {
+            None
+        };
+        let get = if self.take_word("GET") {
+            let name = self.name()?;
+            let picture = self.optional_clause("PICTURE")?;
+            let color = self.optional_clause("COLOR")?;
+            Some(Get {
+                name,
+                picture,
+                color,
+            })
+        } else {
+            None
+        };
+        if say.is_none() && get.is_none() {
+            return Err(Error::new(self.line, "expected SAY, GET, BOX, or TO"));
+        }
+        Ok(ScreenCommand::Position { row, col, say, get })
+    }
+
+    fn optional_clause(&mut self, word: &str) -> Result<Option<Expression>, Error> {
+        self.take_word(word)
+            .then(|| self.expression(0, 0))
+            .transpose()
+    }
+
+    fn coordinate_pair(&mut self) -> Result<(Expression, Expression), Error> {
+        let first = self.expression(0, 0)?;
+        if !self.take(&Token::Comma) {
+            return Err(Error::new(self.line, "expected comma between coordinates"));
+        }
+        Ok((first, self.expression(0, 0)?))
+    }
+
     fn take(&mut self, expected: &Token<'_>) -> bool {
         if self.tokens.get(self.position) == Some(expected) {
             self.position += 1;
@@ -417,7 +585,9 @@ impl Cursor<'_> {
         let token = self.tokens.get(self.position);
         self.position += 1;
         let mut left = match token {
-            Some(Token::Text(value)) => Expression::Literal(Value::Text(Rc::from(*value))),
+            Some(Token::Text(value)) => {
+                Expression::Literal(Value::Text(Rc::from(value.as_bytes())))
+            }
             Some(Token::Integer(value)) => Expression::Literal(Value::Integer(*value)),
             Some(Token::Logical(value)) => Expression::Literal(Value::Logical(*value)),
             Some(Token::Nil) => Expression::Literal(Value::Nil),

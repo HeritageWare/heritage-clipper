@@ -1,6 +1,6 @@
 # Testing
 
-Run the following commands from the repository root with the pinned toolchain.
+Run the following commands from the repository root with the pinned toolchain and the sibling `../heritage-dos-console` checkout.
 
 ```sh
 cargo fmt --all -- --check
@@ -8,8 +8,22 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-The checked-in CI workflow configures Linux x86-64 and ARM64, macOS ARM64, and Windows x86-64. Platform execution evidence depends on completed jobs.
+The checked-in CI workflow configures Linux x86-64 and ARM64, macOS ARM64, and Windows x86-64. A standalone CI checkout needs the sibling dependency provisioned before it can build this profile. Platform execution evidence depends on completed jobs.
 
 Declaration regressions cover duplicate locals in one declaration and across lines, as well as collisions with parameters in routines that are never called. An ASCII byte regression preserves DEL inside character literals and permits it inside comments.
 
 The example and inline fixtures are independently authored and distributed under Apache-2.0. Tests assert exact stdout bytes from the CLI, local and control-flow behavior, and bounded error handling. The procedure tests exercise case folding, significant procedure names, fallthrough, isolated local scope, nested return, and limits on call expansion. The parameter tests cover reference aliasing, expression arguments, positional gaps, surplus arguments, and validation before execution. The function tests check scalar calls inside expressions, return propagation, and nesting limits. Selected argument binding, mutation, and scalar return cases have reference evidence for CA-Clipper 5.2e DOS. The parser and runtime limits are implementation tests. Record further comparisons in keeping with the [Foundation conformance and CI plan](https://github.com/heritageware/foundation/blob/main/CONFORMANCE.md).
+
+## Interactive checks
+
+```sh
+cargo test --locked --test interactive
+cargo run --locked -- run --tui examples/customer_form.prg
+cargo run --locked -- run --headless-keys examples/customer_form.keys examples/customer_form.prg
+```
+
+The demo and key script are independently authored Apache-2.0 fixtures. The scripted run enters Ada Lovelace, Sao Paulo, and Analyst, confirms the details, and exits. The final snapshot includes the restored form, the uppercase role, and the confirmation summary. In a terminal, repeat with Esc during field editing to discard pending edits, or choose N in the confirmation dialog.
+
+Tests inspect screen cells and attributes before and after editing and region restoration, check scripted `INKEY()` codes and wait modes, and compare the demo's CLI snapshot byte for byte with the backend snapshot. The 80×25 CP437 console cases carry `implemented-unverified` evidence for the CA-Clipper 5.2e DOS target. The published CA-Clipper 5.3 descriptions guide overlapping syntax and behavior. [`@...GET`](https://harbour.github.io/doc/clc53.html#at-get-cmd) · [`READ`](https://harbour.github.io/doc/clc53.html#read-cmd) · [`SETCOLOR()`](https://harbour.github.io/doc/clc53.html#setcolor) · [`INKEY()`](https://harbour.github.io/doc/clc53.html#inkey)
+
+The interactive baseline covers positioned output, basic field pictures, boxes, screen save and restore, and keyboard-driven loops. `ACHOICE()`, `TBROWSE`, the preprocessor, the `DBFNTX` RDD, and the `.OBJ`/`.EXE` linker remain pending.
